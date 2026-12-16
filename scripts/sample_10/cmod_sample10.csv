@@ -1,0 +1,11 @@
+shot,category,heating,note
+1160928008,good,ohmic,Bt 7.7 T / Ip 1.09 MA high-field high-current ohmic
+1160628029,good,ohmic,Bt 6.4 T mid-field ohmic
+1160609017,good,ohmic,Ip 0.57 MA low-current ohmic
+1160708010,good,ohmic,nebar 1.6e20 high-density ohmic
+1160901011,good,icrh,0.54 MW ICRH / Bt 7.8 T / Ip 1.18 MA
+1160608020,good,icrh,1.7 MW ICRH / betaN 0.78
+1160609016,good,icrh,2.3 MW ICRH / Ip 0.56 MA / nebar 0.97e20
+1160819014,good,icrh,3.0 MW ICRH / Bt 7.8 T / Ip 1.20 MA
+1160503030,poor,ohmic,sparse TS with 10 keV outliers
+1160929006,poor,icrh,sparse channels; 3.5 keV Te outlier ignored; slices with points 1+ keV off the fit
