@@ -1,8 +1,9 @@
 """TCV data workflow, built from the DEFUSE exports and the LIUQE reconstructions of the MEQ databases.
 
-- DEFUSE, one MATLAB v7.3 export per shot: the 0D signals and the raw Thomson channels.
+- DEFUSE, one MATLAB v7.3 export per shot: the measured 0D signals and the raw Thomson channels.
 - MEQ databases: the LIUQE reconstructions, as the full GEQDSK block (sources.liuqe_geqdsk_dataset),
-  whose flux map also places the Thomson channels in rho_tor_norm.
+  whose flux map also places the Thomson channels in rho_tor_norm,
+  and the 0D signals of the reconstruction (LIUQE_SOURCES).
 DEFUSE's own spline fits of the profiles are not read, the channels are GP fit here like C-Mod's and MAST's.
 Only the shots with both a DEFUSE export and a MEQ database are built.
 TCV data has no release permission, so the datasets stop at the internal store (publishable False).
@@ -61,18 +62,17 @@ ZERO_D_SOURCES = {
     "n_e_line_average": "NEavg",
     "power_radiated": "PradTot",
 }
-# DEFUSE signal of the LIUQE reconstruction -> standardized name.
-# DEFUSE gives them on the MEQ database's reconstruction times,
-# so they are snapped onto the 1 kHz timebase with the GEQDSK block (_equilibrium_0d_dataset)
+# LY field of the LIUQE reconstructions (read_liuqe) -> standardized name, the shape fields at the LCFS.
+# They share the clock of the GEQDSK block, so they are snapped onto the 1 kHz timebase with it (_equilibrium_0d_dataset)
 # and held from the last usable reconstruction (DataWorkflow.add_equilibrium_signals).
 LIUQE_SOURCES = {
-    "Wtot": "energy_mhd",
-    "VOL": "volume",
-    "a_minor": "minor_radius",
-    "R_geom": "geometric_axis_r",
-    "KAPPA": "elongation",
-    "DELTA_TOP": "triangularity_upper",
-    "DELTA_BOTTOM": "triangularity_lower",
+    "Wk": "energy_mhd",
+    "Vp": "volume",
+    "aminor": "minor_radius",
+    "rgeom": "geometric_axis_r",
+    "kappa": "elongation",
+    "deltau": "triangularity_upper",
+    "deltal": "triangularity_lower",
 }
 # Heating power -> DEFUSE signals summed into it, in MW.
 # A system a shot does not have is absent from its export, or an empty placeholder, and counts as zero.
@@ -88,10 +88,7 @@ HEATING_SOURCES_MW = {
 PRAD_TOT_HOLD_FLOOR_S = 60e-3
 
 # Every DEFUSE 0D signal a shot needs
-REQUIRED_DEFUSE_SIGNALS = (
-    *ZERO_D_SOURCES.values(),
-    *LIUQE_SOURCES,
-)
+REQUIRED_DEFUSE_SIGNALS = tuple(ZERO_D_SOURCES.values())
 # Every DEFUSE 0D signal read from an export, the heating systems optional
 DEFUSE_SIGNALS = (
     *REQUIRED_DEFUSE_SIGNALS,
@@ -137,16 +134,18 @@ SIGNAL_ATTRS = {
     },
     "r0": {"description": "Reference major radius b0 is given at, LIUQE's r0"},
     "energy_mhd": {
-        "description": "Stored energy from the LIUQE reconstruction (DEFUSE Wtot)"
+        "description": "Stored energy, 3/2 the volume integral of the pressure, from the LIUQE reconstruction (LY Wk)"
     },
     "beta_tor_norm": {
         "description": (
             "Normalized toroidal beta as IMAS defines it, 100 beta_tor a |b0| / |Ip|[MA] with beta_tor = 2 mu0 <p> / b0^2, "
-            "<p> = 2 Wtot / (3 VOL), b0 = rBt / r0 and Ip the LIUQE current (Wtot, VOL, and a_minor of DEFUSE, rBt and Ip of LY), "
+            "<p> = 2 Wk / (3 Vp), a = aminor, b0 = rBt / r0, and Ip, all of the LIUQE reconstruction (LY), "
             "not DEFUSE BETAN, which normalizes with the volume-averaged vacuum field"
         ),
     },
-    "volume": {"description": "Plasma volume inside the boundary, LIUQE (DEFUSE VOL)"},
+    "volume": {
+        "description": "Plasma volume inside the boundary, from the LIUQE reconstruction (LY Vp)"
+    },
     "n_e_line_average": {
         "description": (
             "Line-averaged electron density from the FIR interferometer (DEFUSE NEavg), "
@@ -154,19 +153,19 @@ SIGNAL_ATTRS = {
         ),
     },
     "minor_radius": {
-        "description": "Minor radius of the plasma boundary, LIUQE (DEFUSE a_minor)",
+        "description": "Minor radius of the LCFS, (R_max - R_min) / 2, from the LIUQE reconstruction (LY aminor)",
     },
     "geometric_axis_r": {
-        "description": "Major radius of the geometric center of the boundary, LIUQE (DEFUSE R_geom)",
+        "description": "Major radius of the geometric center of the LCFS, (R_max + R_min) / 2, from the LIUQE reconstruction (LY rgeom)",
     },
     "elongation": {
-        "description": "Elongation of the plasma boundary, LIUQE (DEFUSE KAPPA)",
+        "description": "Elongation of the LCFS, from the LIUQE reconstruction (LY kappa)",
     },
     "triangularity_upper": {
-        "description": "Upper triangularity of the plasma boundary, LIUQE (DEFUSE DELTA_TOP)",
+        "description": "Upper triangularity of the LCFS, from the LIUQE reconstruction (LY deltau)",
     },
     "triangularity_lower": {
-        "description": "Lower triangularity of the plasma boundary, LIUQE (DEFUSE DELTA_BOTTOM)",
+        "description": "Lower triangularity of the LCFS, from the LIUQE reconstruction (LY deltal)",
     },
     "power_radiated": {
         "description": (
@@ -378,7 +377,7 @@ class TCVDataWorkflow(DataWorkflow):
 
         ds_equilibrium = snap_to_grid(ds_equilibrium_liuqe, timebase)
         ds_equilibrium_0d = _equilibrium_0d_dataset(
-            shot, signals, ds_equilibrium, timebase
+            shot, liuqe, ds_equilibrium, timebase
         )
         ds_thomson = snap_to_grid(ds_thomson_native, timebase)
         ds_0d = _zero_d_dataset(shot, signals, timebase)
@@ -489,43 +488,37 @@ def _thomson_dataset(
 
 def _equilibrium_0d_dataset(
     shot: int,
-    signals: dict[str, DefuseSignal],
+    liuqe: dict[str, np.ndarray],
     ds_equilibrium: xr.Dataset,
     timebase: np.ndarray,
 ) -> xr.Dataset:
-    """Place the 0D signals of the LIUQE reconstruction on the grid times their reconstructions land on.
+    """Snap the 0D signals of the LIUQE reconstructions onto the grid times of their reconstructions.
 
-    DEFUSE gives them on the MEQ database's reconstruction times,
-    so they land where the GEQDSK block does and are NaN between,
-    and DataWorkflow.add_equilibrium_signals holds them from the last usable reconstruction.
+    They share the clock of the GEQDSK block, so each is placed on the grid time its reconstruction is snapped to,
+    NaN between, and DataWorkflow.add_equilibrium_signals holds them from the last usable reconstruction.
     beta_tor_norm is normalized as IMAS defines it (normalized_beta),
-    from the reconstruction's own stored energy, volume, minor radius, current, and vacuum field at r0.
+    from the stored energy, volume, minor radius, current, and vacuum field at r0 of the reconstruction.
 
     Args:
         shot: Shot number being read.
-        signals: The DEFUSE 0D signals, every REQUIRED_DEFUSE_SIGNALS among them.
+        liuqe: The reconstructions of the shot, from read_liuqe.
         ds_equilibrium: The GEQDSK block snapped onto the timebase, for the LIUQE current and vacuum field.
         timebase: Uniform 1 kHz timebase [s].
 
     Returns:
         Dataset of the LIUQE_SOURCES signals and beta_tor_norm on dim "idx", with "time" and "shot" coords.
     """
-    snapped = {}
-    for raw_name in LIUQE_SOURCES:
-        signal = signals[raw_name]
-        snapped_by_name = snap_signals_to_grid(
-            shot, signal.time, {raw_name: signal.values}, timebase
-        )
-        snapped[raw_name] = snapped_by_name[raw_name]
+    signals_liuqe = {raw_name: liuqe[raw_name] for raw_name in LIUQE_SOURCES}
+    snapped = snap_signals_to_grid(shot, liuqe["t"], signals_liuqe, timebase)
     data = {
         store_name: snapped[raw_name] for raw_name, store_name in LIUQE_SOURCES.items()
     }
     current = ds_equilibrium["current"].values
     bcentr = ds_equilibrium["bcentr"].values
     data["beta_tor_norm"] = normalized_beta(
-        snapped["Wtot"],
-        snapped["VOL"],
-        snapped["a_minor"],
+        snapped["Wk"],
+        snapped["Vp"],
+        snapped["aminor"],
         bcentr,
         current,
     )

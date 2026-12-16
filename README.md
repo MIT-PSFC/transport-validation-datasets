@@ -137,14 +137,14 @@ beta_tor_norm is normalized as IMAS defines it, 100 beta_tor a |b0| / |Ip|[MA] w
 Every device builds it the same way (`generic.normalized_beta`),
 from the reconstruction's own stored energy and volume, <p> = 2 W / (3 V), with its own a, b0 and Ip:
 EFIT wplasm, vout, aout, bcentr and cpasma on C-Mod, efm plasma_energy, plasma_volume, minor_radius, bvac_val and plasma_current_c on MAST,
-DEFUSE Wtot, VOL, and a_minor with LIUQE rBt / r0 and Ip on TCV,
+LIUQE Wk, Vp, aminor, rBt / r0, and Ip on TCV,
 and the DISPY EFIT wmhd, volume, aminor, bcentr and ipmhd on DIII-D.
 No reconstruction provides a betan calculated in the same way as IMAS's:
 C-Mod's EFIT betan takes |btaxp|, the total field at the magnetic axis,
 MAST's efm betan and DIII-D's tree betan take the vacuum field at the geometric axis,
 and DEFUSE BETAN normalizes beta_tor by the volume-averaged vacuum field.
 volume is that V, the plasma volume inside the boundary of the reconstruction (IMAS `global_quantities/volume`):
-EFIT vout on C-Mod, efm plasma_volume on MAST, DEFUSE VOL (LIUQE) on TCV, and the DISPY EFIT volume on DIII-D.
+EFIT vout on C-Mod, efm plasma_volume on MAST, LIUQE Vp on TCV, and the DISPY EFIT volume on DIII-D.
 energy_mhd on MAST is efm plasma_energy, 3/2 the volume integral of the reconstructed pressure.
 power_ohm is Ip V_loop - dW_pol/dt, computed from the equilibrium reconstruction alone the same way on every device
 (`DataWorkflow.add_equilibrium_signals`, `generic.ohmic_power_on_grid`):
@@ -577,4 +577,4 @@ uv run python -m transport_validation_datasets.cli cmod /path/to/scenarios_avg_d
 | C-Mod | MDSplus through disruption-py | 2016 campaign from the C-Mod SQL summary table (Ip above 100 kA, pulse above 0.5 s), kept only on days with blessed Thomson data | Needs to run somewhere with MDSplus tree access. A shot needs both the core and the edge Thomson system, the edge samples placed on the core's laser pulses one by one. |
 | MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1678 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
 | DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip for the current check, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc) and the full GEQDSK block of the DISPY EFIT run of the shot (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
-| TCV | DEFUSE exports (`TCVno{shot}.h5`, MATLAB v7.3, h5py): the 0D signals and the raw Thomson channels (`SIG/{Te_rho,Ne_rho}/signal/raw`, the vertical chord at R = 0.9 m). The LIUQE reconstructions of the MEQ databases (`TCV{shot}_meqdb.mat`) as the full GEQDSK block (`liuqe_geqdsk_dataset`) | Every shot with both, 964 from 60001 to 82878 | Runs where the PSFC NFS is mounted. Internal store only. DEFUSE's own spline fits are not read |
+| TCV | DEFUSE exports (`TCVno{shot}.h5`, MATLAB v7.3, h5py): the measured 0D signals and the raw Thomson channels (`SIG/{Te_rho,Ne_rho}/signal/raw`, the vertical chord at R = 0.9 m). The LIUQE reconstructions of the MEQ databases (`TCV{shot}_meqdb.mat`) as the full GEQDSK block (`liuqe_geqdsk_dataset`), and the 0D signals of the reconstruction from `LY` (Wk, Vp, and the aminor, rgeom, kappa, deltau, and deltal of the LCFS) | Every shot with both, 964 from 60001 to 82878 | Runs where the PSFC NFS is mounted. Internal store only. DEFUSE's own spline fits are not read |

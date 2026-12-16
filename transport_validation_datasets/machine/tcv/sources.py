@@ -34,6 +34,12 @@ DEFUSE_THOMSON_GROUPS = {"te": "Te_rho", "ne": "Ne_rho"}
 # LIUQE's poloidal flux is per 2 pi radians (COCOS 17), the GEQDSK block's is per radian
 LIUQE_FLUX_PER_RADIAN = 1.0 / (2.0 * np.pi)
 
+# LY 0D fields read per reconstruction: the stored energy, 3/2 the volume integral of the pressure, and the plasma volume
+LIUQE_0D_FIELDS = ("Wk", "Vp")
+# LY boundary shape fields, given on every flux surface, read at the last one, the LCFS.
+# They follow the IMAS boundary definitions, a = (R_max - R_min) / 2 and R_geo = (R_max + R_min) / 2 of the LCFS.
+LIUQE_LCFS_FIELDS = ("aminor", "rgeom", "kappa", "deltau", "deltal")
+
 
 @dataclass(frozen=True)
 class DefuseSignal:
@@ -299,7 +305,7 @@ def read_defuse_thomson(path: Path) -> DefuseThomson | None:
 
 
 def read_liuqe(path: Path) -> dict[str, np.ndarray]:
-    """The LIUQE reconstructions of one MEQ database, only what the GEQDSK block needs.
+    """Read the LIUQE reconstructions of one MEQ database, only what the GEQDSK block and the 0D signals need.
 
     Loads only the liuqe_data struct, about 250 MB in memory while it is read.
     Every per-time array is returned with time on its last axis, whatever MATLAB squeezed.
@@ -308,9 +314,10 @@ def read_liuqe(path: Path) -> dict[str, np.ndarray]:
         path: The MEQ database.
 
     Returns:
-        The LY fields t, Fx (n_z, n_r, n_t), FA, FB, rA, zA, Ip, rBt, lB (n_t,),
-        TQ, PQ, TTpQ, PpQ, iqQ (n_q, n_t), the last flux surface's contour rB_lcfs, zB_lcfs (n_theta, n_t),
-        and the machine description pQ (n_q,), rx (n_r,), zx (n_z,), rl, zl (n_lim,) and r0.
+        The LY fields t, Fx (n_z, n_r, n_t), FA, FB, rA, zA, Ip, rBt, lB, and LIUQE_0D_FIELDS (n_t,),
+        TQ, PQ, TTpQ, PpQ, iqQ (n_q, n_t), LIUQE_LCFS_FIELDS at the LCFS (n_t,),
+        the contour of the LCFS rB_lcfs, zB_lcfs (n_theta, n_t),
+        and the machine description pQ (n_q,), rx (n_r,), zx (n_z,), rl, zl (n_lim,), and r0.
     """
     mat = scipy.io.loadmat(path, variable_names=["liuqe_data"], simplify_cells=True)
     liuqe = mat["liuqe_data"]
@@ -335,13 +342,17 @@ def read_liuqe(path: Path) -> dict[str, np.ndarray]:
     fields["Fx"] = np.asarray(reconstructions["Fx"], dtype=np.float64).reshape(
         flux_shape
     )
-    for name in ("FA", "FB", "rA", "zA", "Ip", "rBt", "lB"):
+    for name in ("FA", "FB", "rA", "zA", "Ip", "rBt", "lB", *LIUQE_0D_FIELDS):
         fields[name] = np.asarray(reconstructions[name], dtype=np.float64).reshape(n_t)
     surfaces_shape = (rho_pol_surfaces.size, n_t)
     for name in ("TQ", "PQ", "TTpQ", "PpQ", "iqQ"):
         fields[name] = np.asarray(reconstructions[name], dtype=np.float64).reshape(
             surfaces_shape
         )
+    # pQ runs from the axis to the LCFS at rho_pol 1
+    for name in LIUQE_LCFS_FIELDS:
+        values = np.asarray(reconstructions[name], dtype=np.float64)
+        fields[name] = values.reshape(surfaces_shape)[-1]
     # Contours of the flux surfaces outside the axis, (n_theta, n_surfaces, n_t), the last one is the LCFS
     contour_r = np.asarray(reconstructions["rq"], dtype=np.float64)
     contour_z = np.asarray(reconstructions["zq"], dtype=np.float64)

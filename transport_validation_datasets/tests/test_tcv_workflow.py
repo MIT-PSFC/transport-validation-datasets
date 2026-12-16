@@ -368,7 +368,8 @@ LIVE_DATA_PRESENT = (
 )
 def test_live_liuqe_block_is_consistent_and_places_the_thomson_channels():
     """One real shot: the flux map hits simagx at the axis, F at the LCFS is bcentr rcentr,
-    FF' and p' match the resampled F and p, and the channels land where DEFUSE puts them in rho_pol."""
+    FF' and p' match the resampled F and p, aminor and rgeom are the IMAS ones of the LCFS contour,
+    and the channels are placed where DEFUSE puts them in rho_pol."""
     liuqe = read_liuqe(meqdb_path(SETTINGS.meqdb_dir, LIVE_SHOT))
     ds = liuqe_geqdsk_dataset(liuqe, LIVE_SHOT)
     times = ds["time"].values
@@ -395,6 +396,13 @@ def test_live_liuqe_block_is_consistent_and_places_the_thomson_channels():
     ffprime_finite_difference = np.gradient(f_squared_half, psi_grid)
     ffprime_ratio = eq_slice["ffprime"].values[3:-3] / ffprime_finite_difference[3:-3]
     assert np.median(ffprime_ratio) == pytest.approx(1.0, abs=0.02)
+    contour_r = liuqe["rB_lcfs"][:, i_mid]
+    contour_r_max = np.nanmax(contour_r)
+    contour_r_min = np.nanmin(contour_r)
+    minor_radius_contour = 0.5 * (contour_r_max - contour_r_min)
+    geometric_axis_r_contour = 0.5 * (contour_r_max + contour_r_min)
+    assert liuqe["aminor"][i_mid] == pytest.approx(minor_radius_contour, abs=1e-3)
+    assert liuqe["rgeom"][i_mid] == pytest.approx(geometric_axis_r_contour, abs=1e-3)
 
     thomson = read_defuse_thomson(defuse_path(SETTINGS.defuse_dir, LIVE_SHOT))
     with h5py.File(defuse_path(SETTINGS.defuse_dir, LIVE_SHOT), "r") as defuse_file:
