@@ -51,6 +51,7 @@ DEFAULT_ZERO_D = {
     "b0": 2.0,
     "energy_mhd": 1.0e5,
     "beta_tor_norm": 1.0,
+    "volume": 0.9,
     "n_e_line_average": NE_AXIS,
     "minor_radius": 0.2,
     "geometric_axis_r": 0.7,

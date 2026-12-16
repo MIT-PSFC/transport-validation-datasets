@@ -74,6 +74,7 @@ SIGNAL_ATTRS = {
             "not the EFIT betan node, which takes |btaxp|"
         ),
     },
+    "volume": {"description": "Plasma volume inside the boundary (EFIT vout)"},
     "power_nbi": {
         "description": "Neutral beam heating power (none on C-Mod)",
     },
@@ -603,6 +604,7 @@ def _get_efit0d_dataset(shot: int, efit_tree: str) -> xr.Dataset | None:
     efit0d_signals = [
         "wmhd",  # Total stored energy (C-Mod has no consistent fast particle measurement, so this is all we've got)
         "beta_tor_norm",  # As IMAS defines it, from wplasm and vout
+        "volume",  # Plasma volume [m^3], vout
         "a_minor",  # Plasma minor radius
         "kappa",  # Plasma elongation
         "tritop",  # Top triangularity

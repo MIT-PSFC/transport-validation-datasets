@@ -100,11 +100,25 @@ class CmodAeqdskMethods:
         return {"rout": rout}
 
     @staticmethod
+    @physics_method(columns=["volume"], tokamak=Tokamak.CMOD)
+    def get_plasma_volume(params: PhysicsMethodParams):
+        """Retrieve the plasma volume inside the LCFS, aeqdsk vout.
+
+        Args:
+            params: disruption-py physics method parameters for the shot.
+
+        Returns:
+            Dict with volume [m^3] on the EFIT times.
+        """
+        volume = _aeqdsk_node(params, r"\efit_aeqdsk:vout/1e6")
+        return {"volume": volume}
+
+    @staticmethod
     @physics_method(columns=["beta_tor_norm"], tokamak=Tokamak.CMOD)
     def get_normalized_beta(params: PhysicsMethodParams):
-        """Retrieve the normalized beta as IMAS defines it, with the vacuum field b0 at r0 (normalized_beta).
+        """Retrieve the normalized beta as IMAS defines it, with the vacuum field b0 at r0.
 
-        Built from EFIT's own stored energy and volume, wplasm = 3/2 <p> vout.
+        Built from EFIT's stored energy and volume, wplasm = 3/2 <p> vout.
         bcentr is the vacuum field at rcencm, the fixed 0.66 m the store's r0 is.
         EFIT's betat normalizes with the vacuum field at rout instead,
         and its betan node multiplies by |btaxp|, the total field at the magnetic axis.

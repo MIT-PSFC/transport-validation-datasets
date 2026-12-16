@@ -31,9 +31,13 @@ STORE_SIGNAL_ATTRS = {
         "ref": "/equilibrium/time_slice(itime)/global_quantities/beta_tor_norm",
         "normalization": (
             "100 beta_tor a |b0| / |Ip|[MA] with beta_tor = 2 mu0 <p> / b0^2, "
-            "<p> = 2 energy_mhd / (3 V) from the reconstruction's own stored energy and plasma volume, "
+            "<p> = 2 energy_mhd / (3 volume) from the stored energy and plasma volume of the reconstruction, "
             "b0 the vacuum field at r0 as IMAS defines it"
         ),
+    },
+    "volume": {
+        "units": "m^3",
+        "ref": "/equilibrium/time_slice(itime)/global_quantities/volume",
     },
     "n_e_line_average": {"units": "m^-3", "ref": "/summary/line_average/n_e/value"},
     "minor_radius": {
@@ -102,6 +106,7 @@ DATASET_0D_SIGNALS = (
     "b0",
     "energy_mhd",
     "beta_tor_norm",
+    "volume",
     "n_e_line_average",
     "minor_radius",
     "geometric_axis_r",

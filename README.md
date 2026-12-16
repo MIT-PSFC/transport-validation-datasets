@@ -12,31 +12,35 @@ next to their attributes in the device modules
 `machine/tcv/tcv_dataset.py` and `machine/d3d/d3d_dataset.py`).
 The units and data dictionary paths every store shares are in `store_schema.py`,
 and the GEQDSK block's attributes in `machine/generic.py` (`GEQDSK_SIGNAL_ATTRS`).
-The stack stage brings every variable onto that convention.
+These conventions are applied to every variable during the stack stage.
+
+COCOS is identified per-shot from the signs of the reconstruction's own Ip, B0, psi and q (`cocos_from_signs`).
+This is necessary because an equilibrium produced by EFIT changes COCOS [depending on sign of Ip and B0](https://efit-ai.gitlab.io/efit/files.html).
 Each unprocessed file records the COCOS index of its GEQDSK signals in a root
-attribute `cocos`. The final dataset carries it as the per-shot variable `cocos`.
-It is identified per shot from the signs of the reconstruction's own Ip, B0, psi and q (`cocos_from_signs`).
+attribute `cocos`, while the final dataset carries it as a per-shot variable.
+%%TODO(ZanderKeith): The following two sentences need work%%
 The psi signals are per radian on every device (C-Mod, MAST and DIII-D from EFIT,
 TCV from LIUQE, whose flux per 2 pi radians is rescaled),
 while the IMAS nodes their `ref` points at hold the total flux in Wb, in COCOS 17.
 
 Every file records where it came from in its root attributes.
-The unprocessed files carry the source package that pulled
-the shot (`source_package`, `source_version`, `source_url`,
-`source_retrieval_time`) and this package as it was at the time
-(`transport_validation_datasets_commit`, `_dirty`, `_branch`, `_url`,
-`_version`, plus `dependency_versions`). The stores merge those over every
-shot they hold (a key the shots disagree on becomes a JSON list of its
-values), and add the build (`build_time`, `build_host`), this package's state
-at build time, and the run configuration as JSON: `device_settings` (the
-`[<device>]` table), `filters` (every threshold the unprocessed and stack
-stages applied, see [Filtering](#filtering)), and `fit_settings` (the fit staging knobs).
+The unprocessed files carry the source package that pulled the shot
+(`source_package`, `source_version`, `source_url`, `source_retrieval_time`)
+and this package as it was at the time
+(`transport_validation_datasets_commit`, `_dirty`, `_branch`, `_url`, `_version`, plus `dependency_versions`).
+The stores merge those over every shot they hold
+(a key the shots disagree on becomes a JSON list of its values),
+and add the build (`build_time`, `build_host`),
+this package's state at build time, and the run configuration as JSON:
+`device_settings` (the `[<device>]` table),
+`filters` (every threshold the unprocessed and stack stages applied, see [Filtering](#filtering)),
+and `fit_settings` (the fit staging knobs).
 
 # Workflow
 
 1: Pull unprocessed data from source and filter down to regions of validity
 
-2: Perform GP profile fitting (DIII-D carries IDA's own GP fits onto the fit grid instead)
+2: Perform GP profile fitting (DIII-D carries GP fits from IDA onto the fit grid instead)
 
 3: Stack shots into the internal dataset
 
@@ -49,17 +53,17 @@ TCV and DIII-D data has no release permission (yet), so those datasets stop at s
 
 Two Zarr stores per dataset, under `<data_assembly_dir>/04_datasets/`:
 
-- `<ds_name>_internal.zarr`, the store for internal use, carrying every signal
-  below. Built by `DataWorkflow.stack_internal_dataset` (the stack stage).
+- `<ds_name>_internal.zarr`, the store for internal use, carrying every signal below.
+  Built by `DataWorkflow.stack_internal_dataset` (the stack stage).
 - `<ds_name>_published.zarr`, the store for release, derived from the internal
-  one with the device's `published_strip_signals` stripped out. Built by
-  `DataWorkflow.publish_dataset` (the publish stage).
+  one with the device's `published_strip_signals` stripped out.
+  Built by `DataWorkflow.publish_dataset` (the publish stage).
 
-Shots are stacked along `shot` and NaN padded along every other dimension, so
-shots of different lengths line up. Only one shot is ever held in memory while
+Shots are stacked along `shot` and NaN padded along every other dimension,
+so shots of different lengths line up. Only one shot is ever held in memory while
 the internal store is built, and the published store is written from it one chunk at a time.
-Both are built beside the old store (`<name>.partial.zarr`) and replace it only once complete,
-and a shot that raises while stacking fails the stack, naming it.
+Both are built beside the old store (`<name>.partial.zarr`) and replace it only once complete.
+A shot that raises while stacking fails the stack and raises an error to be triaged.
 
 The timebase is the unprocessed data's uniform 1 kHz grid.
 `time_idx` is the grid dimension, so shots of different lengths pad to a common size,
@@ -68,16 +72,15 @@ and the `time` variable carries the times themselves.
 Profiles are from Thomson scattering and equilibria from a reconstruction,
 both of which can be slower than 1 kHz or missing for certain timesteps,
 so they are held forward over the grid times that follow them
-and `fresh_profile` / `fresh_equilibrium` mark the grid times that carry a sample of their own.
+and `fresh_profile` / `fresh_equilibrium` mark the grid times that correspond to an actual measurement.
 A profile is held until the next one or the end of the shot on every device, whatever its Thomson cadence,
 so dropped slices are bridged, no profile is NaN after a shot's first fitted slice,
 and `fresh_profile` alone separates a fresh profile from a held one.
 A device's `profile_max_hold` setting caps the hold instead.
-The GEQDSK block of a reconstruction
-is held for at most `MAX_HOLD_PERIODS` (1.5) periods of the reconstruction clock, or `EQUILIBRIUM_HOLD_FLOOR` (10 ms) when that is longer,
-so a few missing reconstructions do not cut the shot,
+The GEQDSK block of a reconstruction is held for at most `MAX_HOLD_PERIODS` (1.5) periods of the reconstruction clock,
+or `EQUILIBRIUM_HOLD_FLOOR` (10 ms) when that is longer, so a few missing reconstructions do not cut the shot,
 and nothing is carried across the end of the shot or a stretch the filtering cut away.
-The 0D signals taken from the reconstruction (`EQUILIBRIUM_0D_SIGNALS`: energy_mhd, beta_tor_norm and the shape)
+The 0D signals taken from the reconstruction (`EQUILIBRIUM_0D_SIGNALS`: energy_mhd, beta_tor_norm, volume, and the shape)
 hold the last usable reconstruction until the next one, with no limit (`hold_from_usable_reconstructions`),
 so they change exactly where `fresh_equilibrium` is 1.
 b0 is not one of them, it is the vacuum field of the measured toroidal field coil current
@@ -85,7 +88,7 @@ b0 is not one of them, it is the vacuum field of the measured toroidal field coi
 
 | Group | Signals | Dimensions |
 | ------ | ------ | ------ |
-| 0D | ip, b0, energy_mhd, beta_tor_norm, n_e_line_average, minor_radius, geometric_axis_r, elongation, triangularity_upper/lower, power_ohm/radiated/nbi/ic/lh/ec | (shot, time_idx) |
+| 0D | ip, b0, energy_mhd, beta_tor_norm, volume, n_e_line_average, minor_radius, geometric_axis_r, elongation, triangularity_upper/lower, power_ohm/radiated/nbi/ic/lh/ec | (shot, time_idx) |
 | Time | time, fresh_profile, fresh_equilibrium | (shot, time_idx) |
 | Per shot | r0, cocos | (shot) |
 | Fitted profiles | t_e, n_e, their _error, _gradient, _gradient_error, _fit_status | (shot, time_idx, rho_tor_norm) |
@@ -94,11 +97,10 @@ b0 is not one of them, it is the vacuum field of the measured toroidal field coi
 | IDA points, DIII-D (internal store only) | ida_psi_n, ida_t_e, ida_n_e, their _error | (shot, time_idx, ida_point) |
 
 The profiles are fit on rho_tor_norm from 0 to 1.6, so every fit anchor is on the fit grid and in the fit plots.
-The fit files, the stores and the IMAS export keep them out to rho_tor_norm 1.1.
+The fit files, the stores, and the IMAS export keep profiles out to rho_tor_norm 1.1.
 
 The heating powers are the launched powers (IMAS `power_launched_*`), not the absorbed ones.
 A heating system the device does not have is zero, so the devices share one schema.
-Everything is float32, flags included, because the padding between shots of different lengths is NaN.
 The power signals (power_ohm/radiated/nbi/ic/lh/ec) are clipped at zero since source records often dip negative
 (bolometer baseline drift, channel pickup), and no heating or radiated power is physically negative.
 
@@ -136,6 +138,8 @@ No reconstruction provides a betan calculated in the same way as IMAS's:
 C-Mod's EFIT betan takes |btaxp|, the total field at the magnetic axis,
 MAST's efm betan and DIII-D's tree betan take the vacuum field at the geometric axis,
 and DEFUSE BETAN normalizes beta_tor by the volume-averaged vacuum field.
+volume is that V, the plasma volume inside the boundary of the reconstruction (IMAS `global_quantities/volume`):
+EFIT vout on C-Mod, efm plasma_volume on MAST, DEFUSE VOL (LIUQE) on TCV, and the DISPY EFIT volume on DIII-D.
 energy_mhd on MAST is efm plasma_energy, 3/2 the volume integral of the reconstructed pressure.
 power_ohm is Ip V_loop - dW_pol/dt, computed from the equilibrium reconstruction alone the same way on every device
 (`DataWorkflow.add_equilibrium_signals`, `generic.ohmic_power_on_grid`):
@@ -154,6 +158,8 @@ on C-Mod the TCI chord 4 `nl_04` over EFIT's `rco2v` for that chord (49 to 61 cm
 on MAST the level 2 summary `line_average_n_e`,
 on TCV the FIR interferometer `NEavg`,
 and on DIII-D the EFIT tree's `\density` with the PCS `dssdenest` where the tree has none.
+
+Everything is float32, flags included, because the padding between shots of different lengths is NaN.
 
 # Filtering
 

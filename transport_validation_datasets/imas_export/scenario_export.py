@@ -398,6 +398,7 @@ def build_core_profiles(factory, slices: list[ShotExportSlice]):
 _SUMMARY_REMAPS = {
     "energy_mhd": ("global_quantities", "energy_mhd"),
     "beta_tor_norm": ("global_quantities", "beta_tor_norm"),
+    "volume": ("global_quantities", "volume"),
     "minor_radius": ("boundary", "minor_radius"),
     "geometric_axis_r": ("boundary", "geometric_axis_r"),
     "elongation": ("boundary", "elongation"),

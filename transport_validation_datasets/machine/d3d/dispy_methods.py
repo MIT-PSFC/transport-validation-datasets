@@ -229,14 +229,14 @@ class D3DMethods:
         return {"b0": bcoil_on_timebase * BCOIL_TO_B0}
 
     @staticmethod
-    @physics_method(columns=["wmhd", "beta_tor_norm"], tokamak=Tokamak.D3D)
+    @physics_method(columns=["wmhd", "volume", "beta_tor_norm"], tokamak=Tokamak.D3D)
     def get_efit_scalars(params: PhysicsMethodParams):
-        """Retrieve the stored energy and normalized beta of the DISPY EFIT, on the grid times its slices land on.
+        """Retrieve the stored energy, plasma volume, and normalized beta of the DISPY EFIT, on the grid times its slices are snapped to.
 
         NaN between the slices and on the invalid ones (_efit_slices),
         DataWorkflow.add_equilibrium_signals holds them from the last usable reconstruction.
         wmhd is the node of the built-in get_efit_parameters, which interpolates it.
-        beta_tor_norm is built as IMAS defines it from the reconstruction's own energy and volume (normalized_beta),
+        beta_tor_norm is built as IMAS defines it from the stored energy and volume of the reconstruction,
         not read from the tree betan, which normalizes with the vacuum field at rout
         and which disruption-py's built-in serves under the column name beta_n.
 
@@ -244,7 +244,7 @@ class D3DMethods:
             params: disruption-py physics method parameters for the shot.
 
         Returns:
-            {"wmhd", "beta_tor_norm": (n_t,)} on the timebase.
+            {"wmhd", "volume", "beta_tor_norm": (n_t,)} on the timebase.
         """
         efit_time, signals = _efit_signals(params, D3DMethods.NORMALIZED_BETA_NODES)
         beta_tor_norm = normalized_beta(
@@ -254,7 +254,11 @@ class D3DMethods:
             signals["bcentr"],
             signals["ipmhd"],
         )
-        scalars = {"wmhd": signals["wmhd"], "beta_tor_norm": beta_tor_norm}
+        scalars = {
+            "wmhd": signals["wmhd"],
+            "volume": signals["volume"],
+            "beta_tor_norm": beta_tor_norm,
+        }
         return snap_signals_to_grid(params.shot_id, efit_time, scalars, params.times)
 
     @staticmethod

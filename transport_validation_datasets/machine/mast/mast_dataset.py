@@ -85,6 +85,7 @@ EQUILIBRIUM_SIGNALS = {
     # plasma_energy (EFM_PLASMA_ENERGY) is 3/2 the volume integral of the reconstructed pressure.
     # Not wplasmd (EFM_WPLASMD), the diamagnetic energy, built on a measured diamagnetic flux that is 0 in level 1
     "plasma_energy": "energy_mhd",
+    "plasma_volume": "volume",
     "minor_radius": "minor_radius",
     "elongation": "elongation",
     "triang_upper": "triangularity_upper",
@@ -122,7 +123,6 @@ REQUIRED_LEVEL1_SIGNALS = {
         "magnetic_axis_r",
         "magnetic_axis_z",
         "plasma_current_c",
-        "plasma_volume",
         "bvac_r",
         "bvac_val",
         # Without q nothing maps onto rho_tor_norm and the COCOS cannot be identified
@@ -165,6 +165,9 @@ SIGNAL_ATTRS = {
             "<p> = 2 plasma_energy / (3 plasma_volume) and b0 = bvac_val at bvac_r (efm minor_radius, plasma_current_c), "
             "not the efm betan, which normalizes with bvac_rgeom, the vacuum field at the geometric axis"
         ),
+    },
+    "volume": {
+        "description": "Plasma volume inside the boundary from the equilibrium reconstruction (efm plasma_volume)",
     },
     "n_e_line_average": {
         "description": "Line-averaged electron density, the level 2 summary line_average_n_e",
@@ -693,11 +696,10 @@ def _equilibrium_0d_dataset(shot: int, efm: xr.Dataset) -> xr.Dataset:
         name: np.asarray(efm[source].values, dtype=float)
         for source, name in EQUILIBRIUM_SIGNALS.items()
     }
-    volume = np.asarray(efm["plasma_volume"].values, dtype=float)
     b0_eq = np.asarray(efm["bvac_val"].values, dtype=float)
     ip_eq = np.asarray(efm["plasma_current_c"].values, dtype=float)
     data["beta_tor_norm"] = normalized_beta(
-        data["energy_mhd"], volume, data["minor_radius"], b0_eq, ip_eq
+        data["energy_mhd"], data["volume"], data["minor_radius"], b0_eq, ip_eq
     )
     return xr.Dataset(
         data_vars={name: ("idx", values) for name, values in data.items()},

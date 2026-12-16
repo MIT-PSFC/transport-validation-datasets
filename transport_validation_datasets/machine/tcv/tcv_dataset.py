@@ -69,14 +69,13 @@ ZERO_D_SOURCES = {
 # and held from the last usable reconstruction (DataWorkflow.add_equilibrium_signals).
 LIUQE_SOURCES = {
     "Wtot": "energy_mhd",
+    "VOL": "volume",
     "a_minor": "minor_radius",
     "R_geom": "geometric_axis_r",
     "KAPPA": "elongation",
     "DELTA_TOP": "triangularity_upper",
     "DELTA_BOTTOM": "triangularity_lower",
 }
-# LIUQE plasma volume, read only for beta_tor_norm (normalized_beta)
-LIUQE_VOLUME_SOURCE = "VOL"
 # Heating power -> DEFUSE signals summed into it, in MW.
 # A system a shot does not have is absent from its export, or an empty placeholder, and counts as zero.
 HEATING_SOURCES_MW = {
@@ -94,7 +93,6 @@ PRAD_TOT_HOLD_FLOOR_S = 60e-3
 REQUIRED_DEFUSE_SIGNALS = (
     *ZERO_D_SOURCES.values(),
     *LIUQE_SOURCES,
-    LIUQE_VOLUME_SOURCE,
 )
 # Every DEFUSE 0D signal read from an export, the heating systems optional
 DEFUSE_SIGNALS = (
@@ -145,6 +143,7 @@ SIGNAL_ATTRS = {
             "not DEFUSE BETAN, which normalizes with the volume-averaged vacuum field"
         ),
     },
+    "volume": {"description": "Plasma volume inside the boundary, LIUQE (DEFUSE VOL)"},
     "n_e_line_average": {
         "description": (
             "Line-averaged electron density from the FIR interferometer (DEFUSE NEavg), "
@@ -506,7 +505,7 @@ def _equilibrium_0d_dataset(
         Dataset of the LIUQE_SOURCES signals and beta_tor_norm on dim "idx", with "time" and "shot" coords.
     """
     snapped = {}
-    for raw_name in (*LIUQE_SOURCES, LIUQE_VOLUME_SOURCE, ZERO_D_SOURCES["b0"]):
+    for raw_name in (*LIUQE_SOURCES, ZERO_D_SOURCES["b0"]):
         signal = signals[raw_name]
         snapped_by_name = snap_signals_to_grid(
             shot, signal.time, {raw_name: signal.values}, timebase
@@ -518,7 +517,7 @@ def _equilibrium_0d_dataset(
     current = ds_equilibrium["current"].values
     data["beta_tor_norm"] = normalized_beta(
         snapped["Wtot"],
-        snapped[LIUQE_VOLUME_SOURCE],
+        snapped["VOL"],
         snapped["a_minor"],
         snapped[ZERO_D_SOURCES["b0"]],
         current,

@@ -150,6 +150,7 @@ DATASET_EQUILIBRIUM_SIGNALS = tuple(
 EQUILIBRIUM_0D_SIGNALS = (
     "energy_mhd",
     "beta_tor_norm",
+    "volume",
     "minor_radius",
     "geometric_axis_r",
     "elongation",

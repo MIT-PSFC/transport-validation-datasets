@@ -50,7 +50,7 @@ from transport_validation_datasets.workflow import DataWorkflow, DeviceSettings
 ZERO_D_RUN_METHODS = [
     "get_plasma_current",  # ip
     "get_toroidal_field",  # b0
-    "get_efit_scalars",  # wmhd, beta_tor_norm
+    "get_efit_scalars",  # wmhd, volume, beta_tor_norm
     "get_line_average_density",  # n_e_line_average
     "get_radiated_power",  # p_rad
     "get_heating_powers",  # p_nbi, p_ech
@@ -62,6 +62,7 @@ ZERO_D_SOURCES = {
     "b0": "b0",
     "energy_mhd": "wmhd",
     "beta_tor_norm": "beta_tor_norm",
+    "volume": "volume",
     "n_e_line_average": "n_e_line_average",
     "minor_radius": "aminor",
     "geometric_axis_r": "rsurf",
@@ -118,6 +119,9 @@ SIGNAL_ATTRS = {
             "<p> = 2 wmhd / (3 volume) of the 1 kHz DISPY EFIT and bcentr the vacuum field at rcentr = r0, "
             "not the tree betan, which normalizes with the vacuum field at rout"
         ),
+    },
+    "volume": {
+        "description": "Plasma volume inside the boundary, 1 kHz DISPY EFIT volume"
     },
     "n_e_line_average": {
         "description": "Line-averaged electron density from the DISPY EFIT tree (density), else the PCS estimate (PTDATA dssdenest)",
