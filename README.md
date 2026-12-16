@@ -373,7 +373,6 @@ uv run python -m transport_validation_datasets.cli d3d /path/to/data_assembly_di
 TCV and DIII-D stop at the internal store (see [Workflow](#workflow)).
 On omega the system MDSplus imports under numpy 1.26, the package's own lock, with Python 3.12
 (numpy 1.26 has no Python 3.13 wheel).
-Keep the venv on `/home` and only the data on `/cscratch`: a job loading a venv's compiled modules from `/cscratch` stalls for many minutes.
 Under numpy 2 disruption-py falls back to the mdsthin thin client by itself.
 
 `--help` lists every flag, and the stages resume

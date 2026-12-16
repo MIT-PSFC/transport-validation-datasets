@@ -16,6 +16,7 @@ dependencies = [
     "mdsthin>=1.7.1",
     "mkgp==3.1.5",
     "numpy>=1.26",
+    "pandas[parquet]>=3.0.5",
     "s3fs>=2026.7.0",
     "scipy>=1.14",
     "xarray",
