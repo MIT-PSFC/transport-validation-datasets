@@ -4,9 +4,9 @@ Most of it comes out of the level 1 store: https://s3.echo.stfc.ac.uk/mast/level
 - efm: the EFIT reconstruction, as the full GEQDSK block and the 0D equilibrium signals.
   Its flux map also places the Thomson channels in rho_tor_norm.
 - ayc: the Thomson profiles, see _thomson_dataset.
-- amc: the toroidal field coil current, which sets b0 (see _zero_d_dataset).
 The level 2 store (https://s3.echo.stfc.ac.uk/mast/level2/shots/{shot}.zarr)
-only supplies the summary signals: ip, power_nbi, n_e_line_average and power_radiated.
+only supplies the summary signals: power_nbi, n_e_line_average, power_radiated,
+and the measured ip, read only to compare with the reconstruction current.
 
 No MDSplus is involved, so this workflow runs anywhere with internet access.
 Reads are slow, so staging runs in a thread pool of prepare_workers threads.
@@ -19,7 +19,6 @@ from dataclasses import dataclass
 import numpy as np
 import xarray as xr
 from loguru import logger
-from scipy.constants import mu_0
 
 from transport_validation_datasets import PACKAGE_ROOT
 from transport_validation_datasets.cleaning import (
@@ -64,7 +63,7 @@ DEFAULT_SHOTLIST_FILE = PACKAGE_ROOT / "machine" / "mast" / "mast_shotlist_M7_M9
 # so every channel is at the same height and only its major radius varies.
 TS_CHANNEL_Z = 0.0
 
-# Plasma current magnitude that marks the end of the shot window [A].
+# Reconstruction current magnitude that marks the end of the shot window [A].
 # Only used to find the last time worth putting on the timebase,
 # the real current cut is min_filter["ip"].
 SHOT_WINDOW_MIN_IP = 100e3
@@ -129,12 +128,7 @@ REQUIRED_LEVEL1_SIGNALS = {
         "qpsi_c",
         *EQUILIBRIUM_SIGNALS,
     ),
-    "amc": ("tf_current",),
 }
-
-# Turns of the toroidal field coil, which set b0 from its current, B = mu0 TF_TURNS I_TF / (2 pi R).
-# The efm bvac_val reconstructs as exactly this from amc/tf_current (24.000 turns on 25 random shots).
-TF_TURNS = 24
 
 # summary/power_nbi is required rather than zero filled: nothing in the archive
 # can tell a shot whose beams were off from one whose beam record is missing.
@@ -145,12 +139,15 @@ REQUIRED_LEVEL2_SIGNALS = {
 # Per-variable attributes
 SIGNAL_ATTRS = {
     "ip": {
-        "description": "Measured plasma current, the level 2 summary ip, signed",
+        "description": (
+            "Plasma current from the equilibrium reconstruction (efm plasma_current_c), signed, "
+            "held from the last usable reconstruction"
+        ),
     },
     "b0": {
         "description": (
-            "Vacuum toroidal field at r0, mu0 24 I_TF / (2 pi r0) from the toroidal field coil current amc/tf_current, "
-            "signed, mean of each 1 ms grid step, the field the reconstruction's bvac_val gives"
+            "Vacuum toroidal field at r0 from the equilibrium reconstruction (efm bvac_val), signed, "
+            "held from the last usable reconstruction"
         ),
     },
     "r0": {
@@ -236,7 +233,7 @@ SIGNAL_ATTRS = {
     "bcentr": {
         "description": (
             "Vacuum toroidal field at the GEQDSK reference radius rcentr, signed. "
-            "The standardized b0 is the same field from the toroidal field coil current on its own fast clock, "
+            "The standardized b0 is this field held from the last usable reconstruction, "
             "and r0 is rcentr."
         ),
         "units": "T",
@@ -264,7 +261,6 @@ class ShotSources:
     Attributes:
         summary: The level 2 summary group.
         efm: The level 1 efm group, the equilibrium reconstruction.
-        amc: The level 1 amc group, with the toroidal field coil current.
         ds_thomson: The usable Thomson slices inside the shot window,
             on their own timebase (see _thomson_dataset).
         timebase: The shot's uniform 1 kHz timebase [s].
@@ -272,7 +268,6 @@ class ShotSources:
 
     summary: xr.Dataset
     efm: xr.Dataset
-    amc: xr.Dataset
     ds_thomson: xr.Dataset
     timebase: np.ndarray
 
@@ -306,7 +301,7 @@ class MASTDataWorkflow(DataWorkflow):
         "power_radiated": (3.0e6, 0.0),
     }
     energy_crash_filter = {"window": 0.02, "drop_over_peak": 0.55, "min_drop": 5e4}
-    # MAST's ip record runs through the current quench, so a small ip cutoff still lets disruption transients in.
+    # The ip cutoff alone still lets the transients of a disruption current quench in.
     # Shots keep a median 0.29 s, so 30 ms rather than C-Mod's 50 ms.
     end_margin = 0.03
     failure_margin = 0.03
@@ -373,7 +368,7 @@ class MASTDataWorkflow(DataWorkflow):
         """Read one shot from the MAST stores into standardized signals.
 
         The three sources are put on the shot's 1 kHz timebase differently:
-        the summary 0D signals and b0 are placed causally (signal_on_grid, see _zero_d_dataset), while the
+        the summary 0D signals are placed causally (signal_on_grid, see _zero_d_dataset), while the
         equilibrium reconstruction, the 0D signals taken from it (_equilibrium_0d_dataset), and the Thomson slices
         are snapped to the nearest grid time without interpolation, since none is meaningful
         interpolated. The equilibrium is written as a full GEQDSK, so only the
@@ -399,10 +394,10 @@ class MASTDataWorkflow(DataWorkflow):
 
         timebase = sources.timebase
         r0 = _reference_radius(sources.efm)
-        ds_0d = _zero_d_dataset(shot, sources.summary, sources.amc, r0, timebase)
+        ds_0d = _zero_d_dataset(shot, sources.summary, timebase)
         ds_equilibrium_0d_efit = _equilibrium_0d_dataset(shot, sources.efm)
         ds_equilibrium_0d = snap_to_grid(ds_equilibrium_0d_efit, timebase)
-        ds_equilibrium_efit = _equilibrium_dataset(shot, sources.efm)
+        ds_equilibrium_efit = efm_geqdsk_dataset(shot, sources.efm)
         ds_equilibrium = snap_to_grid(ds_equilibrium_efit, timebase)
         ds_thomson = snap_to_grid(sources.ds_thomson, timebase)
 
@@ -483,7 +478,7 @@ def open_shot_sources(shot: int) -> ShotSources | None:
 
     The groups open in the order of REQUIRED_LEVEL1_SIGNALS, then REQUIRED_LEVEL2_SIGNALS,
     and the first one missing a signal fails the shot.
-    The shot window ends at the last plasma current above SHOT_WINDOW_MIN_IP.
+    The shot window ends at the last reconstruction current above SHOT_WINDOW_MIN_IP.
 
     Args:
         shot: Shot number to open.
@@ -494,7 +489,7 @@ def open_shot_sources(shot: int) -> ShotSources | None:
 
     Raises:
         MissingSourceError: If the shot has no store, a required group or signal,
-            plasma current, b0 reference radius, or usable Thomson slice.
+            reconstruction current, b0 reference radius, or usable Thomson slice.
     """
     groups = {}
     for store_path, required, level in (
@@ -514,16 +509,20 @@ def open_shot_sources(shot: int) -> ShotSources | None:
                 )
             groups[group] = ds_group
 
-    summary = groups["summary"]
-    summary_time = summary["time"].values
-    ip = np.asarray(summary["ip"].values, dtype=float)
-    in_shot = np.abs(ip) > SHOT_WINDOW_MIN_IP
+    efm = groups["efm"]
+    efm_time = np.asarray(efm["time"].values, dtype=float)
+    current = np.asarray(efm["plasma_current_c"].values, dtype=float)
+    with np.errstate(invalid="ignore"):
+        in_shot = np.abs(current) > SHOT_WINDOW_MIN_IP
     if in_shot.sum() < 2:
-        raise MissingSourceError(f"No plasma current above {SHOT_WINDOW_MIN_IP:.0f} A.")
-    bvac_r = np.asarray(groups["efm"]["bvac_r"].values, dtype=float)
+        raise MissingSourceError(
+            f"No reconstruction current above {SHOT_WINDOW_MIN_IP:.0f} A."
+        )
+    bvac_r = np.asarray(efm["bvac_r"].values, dtype=float)
     if not np.isfinite(bvac_r).any():
         raise MissingSourceError("No finite efm/bvac_r, the radius b0 is given at.")
-    timebase = make_uniform_1kHz_timebase(float(summary_time[in_shot][-1]))
+    time_end = float(efm_time[in_shot][-1])
+    timebase = make_uniform_1kHz_timebase(time_end)
 
     ds_thomson = _thomson_dataset(shot, groups["ayc"], timebase)
     if ds_thomson.sizes["idx"] == 0:
@@ -531,9 +530,8 @@ def open_shot_sources(shot: int) -> ShotSources | None:
             "No Thomson slices with usable data within the shot window."
         )
     return ShotSources(
-        summary=summary,
-        efm=groups["efm"],
-        amc=groups["amc"],
+        summary=groups["summary"],
+        efm=efm,
         ds_thomson=ds_thomson,
         timebase=timebase,
     )
@@ -621,28 +619,19 @@ def _reference_radius(efm: xr.Dataset) -> float:
     return float(np.nanmedian(bvac_r))
 
 
-def _zero_d_dataset(
-    shot: int,
-    summary: xr.Dataset,
-    amc: xr.Dataset,
-    r0: float,
-    timebase: np.ndarray,
-) -> xr.Dataset:
-    """Place the summary 0D signals and b0 onto the timebase under standardized names.
+def _zero_d_dataset(shot: int, summary: xr.Dataset, timebase: np.ndarray) -> xr.Dataset:
+    """Place the summary 0D signals onto the timebase under standardized names.
 
     Every signal is placed causally (signal_on_grid), never interpolated,
     so no grid time draws on a later sample,
     and power_radiated is then smoothed non-causally (smoothed_power), the DIII-D prad_tot kernel.
-    b0 is the vacuum field of the toroidal field coil current at r0, the field EFIT's bvac_val gives.
     The 0D signals taken from the reconstruction are in _equilibrium_0d_dataset,
-    and power_ohm comes from the GEQDSK block (DataWorkflow.add_equilibrium_signals).
-    Plasma current and toroidal field keep their source sign, as on C-Mod.
+    and ip, b0, and power_ohm come from the GEQDSK block (DataWorkflow.add_equilibrium_signals).
+    The measured plasma current keeps its source sign, as on C-Mod.
 
     Args:
         shot: Shot number being read.
         summary: The level 2 summary group.
-        amc: The level 1 amc group.
-        r0: The radius b0 is given at [m] (_reference_radius).
         timebase: Uniform 1 kHz timebase [s].
 
     Returns:
@@ -654,18 +643,17 @@ def _zero_d_dataset(
         for source, name in SUMMARY_SIGNALS.items()
     }
     ip = np.asarray(summary["ip"].values, dtype=float)
-    data["ip"] = signal_on_grid(summary_time, ip, timebase)
-    tf_time = np.asarray(amc["time"].values, dtype=float)
-    tf_current = np.asarray(amc["tf_current"].values, dtype=float) * 1e3  # [kA] -> [A]
-    b0_tf = mu_0 * TF_TURNS * tf_current / (2.0 * np.pi * r0)
-    data["b0"] = signal_on_grid(tf_time, b0_tf, timebase)
+    data["ip_measured"] = signal_on_grid(summary_time, ip, timebase)
     # Smoothed non-causally (smoothed_power)
     data["power_radiated"] = smoothed_power(data["power_radiated"])
     data["power_nbi"] = injected_power_on_grid(
         summary_time, summary["power_nbi"].values, timebase
     )
     # MAST has no ICRF, lower hybrid or ECH
-    data.update(absent_heating_powers(data["ip"], ("power_ic", "power_lh", "power_ec")))
+    powers_absent = absent_heating_powers(
+        timebase, ("power_ic", "power_lh", "power_ec")
+    )
+    data.update(powers_absent)
 
     return xr.Dataset(
         data_vars={name: ("idx", values) for name, values in data.items()},
@@ -771,7 +759,7 @@ def efm_flux_map(efm: xr.Dataset) -> xr.DataArray:
     return psirz.transpose("time", "major_radius", "z")
 
 
-def _equilibrium_dataset(shot: int, efm: xr.Dataset) -> xr.Dataset:
+def efm_geqdsk_dataset(shot: int, efm: xr.Dataset) -> xr.Dataset:
     """Build the full GEQDSK reconstruction, on the EFIT timebase.
 
     Profiles and contours the group is missing are staged as NaN rather than dropping the shot.

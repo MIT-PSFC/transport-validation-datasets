@@ -28,6 +28,7 @@ from transport_validation_datasets.filters import (
     ENERGY_SANITY_LEEWAY,
     ENERGY_SANITY_START_WINDOW,
     clip_powers,
+    current_mismatch_note,
     energy_sanity_reason,
     mask_spans,
     ohmic_power_sign_reason,
@@ -65,6 +66,7 @@ from transport_validation_datasets.gp_fitting.dispatcher import (
 )
 from transport_validation_datasets.machine.generic import (
     DATASET_EQUILIBRIUM_SIGNALS,
+    EQUILIBRIUM_BLOCK_0D_SOURCES,
     EQUILIBRIUM_HOLD_FLOOR,
     MAX_HOLD_PERIODS,
     POLOIDAL_ENERGY_RATE_WINDOW,
@@ -692,10 +694,11 @@ class DataWorkflow(ABC):
     def get_source_dataset(self, shot: int) -> xr.Dataset | None:
         """Read one shot from the device's source into standardized signals.
 
-        Everything the datasets need, under the standardized names, on
-        the shot's uniform 1 kHz timebase, except power_ohm.
-        The EQUILIBRIUM_0D_SIGNALS sit on the grid times their reconstructions land on, NaN between,
-        and add_equilibrium_signals holds them and derives power_ohm.
+        Everything the datasets need, under the standardized names,
+        on the uniform 1 kHz timebase of the shot, except ip, b0, and power_ohm.
+        The EQUILIBRIUM_0D_SIGNALS but ip and b0 sit on the grid times of their reconstructions, NaN between,
+        and add_equilibrium_signals copies ip and b0 from the GEQDSK block, holds them all, and derives power_ohm.
+        The measured plasma current is placed causally as ip_measured, for current_mismatch_note alone.
         Filtering, plotting, and writing are make_unprocessed_data_files' job.
 
         Args:
@@ -714,7 +717,8 @@ class DataWorkflow(ABC):
         """Hold the 0D signals taken from the reconstruction and derive power_ohm, the same way on every device.
 
         Both draw on the usable reconstructions alone.
-        The EQUILIBRIUM_0D_SIGNALS hold the last usable one until the next (hold_from_usable_reconstructions),
+        ip and b0 are copied from the GEQDSK block (EQUILIBRIUM_BLOCK_0D_SOURCES),
+        the EQUILIBRIUM_0D_SIGNALS hold the last usable one until the next (hold_from_usable_reconstructions),
         and power_ohm comes from the GEQDSK block (ohmic_power_on_grid).
         Runs on every source pull, a kept one included, so a change here reaches the files with a refilter.
         A device that derives more from the reconstruction extends this.
@@ -726,6 +730,13 @@ class DataWorkflow(ABC):
         Returns:
             The same dataset.
         """
+        block_0d_attrs = {}
+        for name, block_name in EQUILIBRIUM_BLOCK_0D_SOURCES.items():
+            # Fresh attributes, so the IMAS path of the block variable does not carry over
+            ds_standardized[name] = ds_standardized[block_name].copy()
+            ds_standardized[name].attrs = {}
+            block_0d_attrs[name] = self.signal_attrs.get(name, {})
+        apply_signal_attrs(ds_standardized, block_0d_attrs)
         hold_from_usable_reconstructions(ds_standardized, reconstruction_usable)
         ds_shot = ds_standardized.squeeze(EPISODE_DIM, drop=True)
         power_ohm = ohmic_power_on_grid(ds_shot, reconstruction_usable)
@@ -901,9 +912,11 @@ class DataWorkflow(ABC):
         Each segment is started where a kept usable reconstruction reaches,
         and only one segment is kept (keep_best_segment):
         the one with the most profile samples among those at least min_pulse_length long.
-        The shot is rejected when ip never reaches its min_filter threshold,
+        The shot is rejected when ip never reaches its min_filter threshold at or before the last usable reconstruction,
         when that segment is shorter than min_pulse_length,
         or when shot_rejection_reason finds a broken record in it.
+        An accepted shot whose measured current disagrees with ip at the kept reconstructions is logged (current_mismatch_note).
+        ip is the reconstruction current, and ip_measured is dropped from the filtered dataset.
 
         Rejected shots are plotted unfiltered to rejected_shots_dir.
         Accepted shots are plotted unfiltered to accepted_shots_dir,
@@ -931,10 +944,12 @@ class DataWorkflow(ABC):
             self.energy_crash_filter,
             self.end_margin,
             self.failure_margin,
+            reconstruction_usable,
         )
         if slice_filter is None:
             logger.warning(
-                f"Shot {shot} rejected: |ip| never reaches {self.min_filter['ip']:g} A"
+                f"Shot {shot} rejected: |ip| never reaches {self.min_filter['ip']:g} A "
+                "at or before the last usable reconstruction"
             )
             self._plot_unprocessed(ds_input, shot, None, None, None)
             return None
@@ -982,7 +997,9 @@ class DataWorkflow(ABC):
         # this also gives every static quantity (the limiter contour, the fixed grid extents) a time axis.
         # The internal dataset carries them per slice like everything else, and
         # _hold_equilibrium indexes them by grid time.
-        ds_filtered = ds_input.where(valid_mask, drop=True)
+        # The measured current is read for current_mismatch_note alone and never written.
+        ds_stored_signals = ds_input.drop_vars("ip_measured")
+        ds_filtered = ds_stored_signals.where(valid_mask, drop=True)
 
         # 4: Reject the shot when the kept segment is shorter than min_pulse_length
         pulse_length = kept_span(kept_mask, times)
@@ -1001,6 +1018,10 @@ class DataWorkflow(ABC):
                 ds_input, shot, end_margin_time, transient_spans, None
             )
             return None
+        # 6: Warn when the measured current and the reconstruction current disagree at the kept reconstructions
+        mismatch_note = current_mismatch_note(ds_shot, kept_mask, reconstruction_usable)
+        if mismatch_note is not None:
+            logger.warning(f"Shot {shot}: {mismatch_note}")
         # Plot the entire shot, with the kept segment shaded green
         kept_spans = mask_spans(kept_mask, times)
         self._plot_unprocessed(

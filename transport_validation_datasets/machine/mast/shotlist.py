@@ -2,7 +2,7 @@
 
 A shot of one of CAMPAIGNS makes the list when
 1: its stores carry everything get_source_dataset reads (open_shot_sources),
-2: its plasma current passes the workflow's ip gates (see _ip_window), and
+2: its reconstruction current passes the ip gates of the workflow (see _ip_window), and
 3: the Thomson chord passes within NEAR_AXIS_RHO_TOR_NORM of the magnetic axis
    for more than NEAR_AXIS_MIN_FRACTION of the time those gates keep.
 
@@ -18,15 +18,14 @@ so running the same command again retries it.
 
 import csv
 import datetime
-import json
 import sys
-import urllib.parse
-import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import fire
 import numpy as np
+import pandas as pd
 import xarray as xr
 from loguru import logger
 
@@ -39,21 +38,28 @@ from transport_validation_datasets.machine.generic import (
     mappable_q_profiles,
     nearest_in_reach,
     rho_tor_norm_from_psi_n,
-    signal_on_grid,
+    snap_to_grid,
     usable_psi_ranges,
+    usable_reconstructions,
+    values_held_from_usable,
 )
 from transport_validation_datasets.machine.mast.mast_dataset import (
     DEFAULT_SHOTLIST_FILE,
+    S3_ENDPOINT,
     TS_CHANNEL_Z,
     MASTDataWorkflow,
     MASTSettings,
     MissingSourceError,
     efm_flux_map,
+    efm_geqdsk_dataset,
     open_shot_sources,
 )
 
-# FAIR-MAST shot catalog, pages of at most 100 shots
-CATALOG_URL = "https://mastapp.site/json/shots"
+# FAIR-MAST catalog of the level 1 stores, on the same S3 endpoint as the stores.
+# It labels the campaign of every shot.
+# The level 2 catalog labels some shots "Unknown".
+# A shot without a level 2 store is rejected by open_shot_sources with a reason.
+CATALOG_PATH = "s3://mast/fairmast-meta/l1_shots.parquet"
 CAMPAIGNS = ("M7", "M8", "M9")
 
 # The purpose of this repo is to validate transport codes,
@@ -62,53 +68,52 @@ NEAR_AXIS_RHO_TOR_NORM = 0.1
 NEAR_AXIS_MIN_FRACTION = 0.8
 
 
-def _campaign_shots(campaign: str) -> list[int]:
-    """Page through the FAIR-MAST catalog for the shots of one campaign.
-
-    Args:
-        campaign: Campaign name, e.g. "M9".
+def _campaign_of_shot() -> dict[int, str]:
+    """Read the FAIR-MAST catalog for the shots of CAMPAIGNS.
 
     Returns:
-        The campaign's shot numbers, in catalog order.
+        Campaign of each shot of CAMPAIGNS, keyed by shot number.
     """
-    shots = []
-    cursor = None
-    while True:
-        query = {"filters": f"campaign$eq:{campaign}", "size": 100}
-        if cursor is not None:
-            query["cursor"] = cursor
-        url = f"{CATALOG_URL}?{urllib.parse.urlencode(query)}"
-        with urllib.request.urlopen(url, timeout=60) as response:
-            page = json.load(response)
-        shots += [item["shot_id"] for item in page["items"]]
-        if page["next_page"] is None:
-            return shots
-        # next_page comes URL encoded, urlencode would encode it twice
-        cursor = urllib.parse.unquote(page["next_page"])
+    catalog = pd.read_parquet(
+        CATALOG_PATH,
+        columns=["shot_id", "campaign"],
+        storage_options={"anon": True, "endpoint_url": S3_ENDPOINT},
+    )
+    mask_campaign = catalog["campaign"].isin(CAMPAIGNS)
+    catalog_campaigns = catalog[mask_campaign]
+    campaign_by_shot = catalog_campaigns.set_index("shot_id")["campaign"]
+    return campaign_by_shot.to_dict()
 
 
-def _ip_window(summary: xr.Dataset, timebase: np.ndarray) -> np.ndarray:
-    """Mask the timebase where the workflow's ip gates keep the shot.
+def _ip_window(shot: int, efm: xr.Dataset, timebase: np.ndarray) -> np.ndarray:
+    """Mask the timebase where the ip gates of the workflow keep the shot.
 
-    The ip part of DataWorkflow.filter_and_plot:
+    The ip part of DataWorkflow.filter_and_plot, on the current the workflow stores as ip:
+    the efm current held from the last usable reconstruction (usable_reconstructions, values_held_from_usable),
     before the end-of-shot cut (end_of_shot_index) and above the min_filter ip threshold,
     with only the longest segment kept.
     The other signals can only cut this down,
     so a shot too short here is too short for the workflow.
 
     Args:
-        summary: The level 2 summary group.
+        shot: Shot number being scanned.
+        efm: The level 1 efm group.
         timebase: The shot's uniform 1 kHz timebase [s].
 
     Returns:
         Mask over timebase, True where the ip gates keep the sample.
     """
     ip_min = MASTDataWorkflow.min_filter["ip"]
-    summary_time = summary["time"].values
-    ip_source = np.asarray(summary["ip"].values, dtype=float)
-    ip_signed = signal_on_grid(summary_time, ip_source, timebase)
-    ip = np.abs(ip_signed)
-    end_cut_index = end_of_shot_index(ip, timebase, ip_min, MASTDataWorkflow.end_margin)
+    ds_block_efm = efm_geqdsk_dataset(shot, efm)
+    ds_block_snapped = snap_to_grid(ds_block_efm, timebase)
+    ds_block = ds_block_snapped.swap_dims({"idx": "time"})
+    reconstruction_usable = usable_reconstructions(ds_block)
+    current = ds_block["current"].values
+    ip_held = values_held_from_usable(current, reconstruction_usable, timebase)
+    ip = np.abs(ip_held)
+    end_cut_index = end_of_shot_index(
+        ip, timebase, ip_min, MASTDataWorkflow.end_margin, reconstruction_usable
+    )
     if end_cut_index is None:
         return np.zeros(timebase.size, dtype=bool)
     mask_before_end = np.arange(timebase.size) < end_cut_index
@@ -223,7 +228,12 @@ def _scan_shot(shot: int) -> dict | None:
     if sources is None:
         return None
 
-    mask_window = _ip_window(sources.summary, sources.timebase)
+    # The efm group loads lazily, so a failed read can first show here
+    try:
+        mask_window = _ip_window(shot, sources.efm, sources.timebase)
+    except Exception as e:
+        logger.warning(f"Shot {shot}: failed to build the reconstruction current: {e}")
+        return None
     window_times = sources.timebase[mask_window]
     pulse_length = kept_span(mask_window, sources.timebase)
     row.update(pulse_length=round(pulse_length, 3))
@@ -268,11 +278,12 @@ class MASTShotlistCLI:
         scan_csv = Path(scan_csv)
         shotlist_file = Path(shotlist_file)
 
-        campaign_of_shot = {}
+        campaign_of_shot = _campaign_of_shot()
+        shots_per_campaign = Counter(campaign_of_shot.values())
         for campaign in CAMPAIGNS:
-            shots = _campaign_shots(campaign)
-            logger.info(f"{campaign}: {len(shots)} shots in the catalog")
-            campaign_of_shot.update(dict.fromkeys(shots, campaign))
+            logger.info(
+                f"{campaign}: {shots_per_campaign[campaign]} shots in the catalog"
+            )
 
         scanned = set()
         if scan_csv.exists():

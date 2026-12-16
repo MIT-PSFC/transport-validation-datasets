@@ -54,12 +54,10 @@ from transport_validation_datasets.store_schema import apply_signal_attrs
 from transport_validation_datasets.workflow import DataWorkflow, DeviceSettings
 
 # Standardized name -> measured DEFUSE signal, SI in DEFUSE, each placed causally (signal_on_grid).
-# ip and b0 keep their source sign (negative in the usual TCV configuration).
-# BZERO is LIUQE rBt / r0 on the LIUQE clock, the vacuum field of the TF current LIUQE takes as input,
-# so it is placed like a measurement rather than held from the usable reconstructions.
+# ip_measured keeps its source sign (negative in the usual TCV configuration).
+# ip and b0 are LIUQE Ip and rBt / r0, copied from the GEQDSK block (DataWorkflow.add_equilibrium_signals).
 ZERO_D_SOURCES = {
-    "ip": "I_P",
-    "b0": "BZERO",
+    "ip_measured": "I_P",
     "n_e_line_average": "NEavg",
     "power_radiated": "PradTot",
 }
@@ -128,9 +126,14 @@ FRINGE_PERSIST_TOLERANCE = 0.5
 
 # Per-variable attributes. The store signals take their units and refs from STORE_SIGNAL_ATTRS.
 SIGNAL_ATTRS = {
-    "ip": {"description": "Measured plasma current, signed (DEFUSE I_P)"},
+    "ip": {
+        "description": "Plasma current from the LIUQE reconstruction (LY Ip), signed, held from the last usable reconstruction",
+    },
     "b0": {
-        "description": "Vacuum toroidal field at r0, signed, DEFUSE BZERO (LIUQE rBt / r0)",
+        "description": (
+            "Vacuum toroidal field at r0 from the LIUQE reconstruction (LY rBt / r0), signed, "
+            "held from the last usable reconstruction"
+        ),
     },
     "r0": {"description": "Reference major radius b0 is given at, LIUQE's r0"},
     "energy_mhd": {
@@ -139,7 +142,7 @@ SIGNAL_ATTRS = {
     "beta_tor_norm": {
         "description": (
             "Normalized toroidal beta as IMAS defines it, 100 beta_tor a |b0| / |Ip|[MA] with beta_tor = 2 mu0 <p> / b0^2, "
-            "<p> = 2 Wtot / (3 VOL), b0 = BZERO at r0 and Ip the LIUQE current (DEFUSE Wtot, VOL, a_minor, BZERO), "
+            "<p> = 2 Wtot / (3 VOL), b0 = rBt / r0 and Ip the LIUQE current (Wtot, VOL, and a_minor of DEFUSE, rBt and Ip of LY), "
             "not DEFUSE BETAN, which normalizes with the volume-averaged vacuum field"
         ),
     },
@@ -202,7 +205,7 @@ SIGNAL_ATTRS = {
     "bcentr": {
         "description": (
             "Vacuum toroidal field at the GEQDSK reference radius rcentr, signed, LIUQE rBt / r0. "
-            "The standardized b0 is the same field from DEFUSE BZERO, and r0 is rcentr."
+            "The standardized b0 is this field held from the last usable reconstruction, and r0 is rcentr."
         ),
     },
 }
@@ -333,6 +336,7 @@ class TCVDataWorkflow(DataWorkflow):
         and the Thomson slices are snapped to the nearest grid time without interpolation,
         since none is meaningful interpolated.
         LIUQE reconstructs every millisecond and Thomson fires every ~17 ms.
+        The timebase runs to the last reconstruction whose |Ip| passes the ip min_filter.
 
         Args:
             shot: Shot number to read.
@@ -348,14 +352,19 @@ class TCVDataWorkflow(DataWorkflow):
         if missing:
             self.record_failed_shot(shot, f"Missing DEFUSE signals {missing}.")
             return None
-        # The timebase ends at the last time the plasma current magnitude passes the ip filter
-        ip = signals["I_P"]
+        liuqe = sources.liuqe
+        r0 = liuqe["r0"]
+        ds_equilibrium_liuqe = liuqe_geqdsk_dataset(liuqe, shot)
+        # The timebase ends at the last reconstruction whose current magnitude passes the ip filter
+        current = ds_equilibrium_liuqe["current"].values
         ip_min = self.min_filter["ip"]
-        mask_ip_valid = np.abs(ip.values) > ip_min
+        with np.errstate(invalid="ignore"):
+            mask_ip_valid = np.abs(current) > ip_min
         if not mask_ip_valid.any():
-            self.record_failed_shot(shot, f"|I_P| never exceeds {ip_min:.0f} A.")
+            self.record_failed_shot(shot, f"|LIUQE Ip| never exceeds {ip_min:.0f} A.")
             return None
-        ip_end_time = float(ip.time[mask_ip_valid].max())
+        reconstruction_times = ds_equilibrium_liuqe["time"].values
+        ip_end_time = float(reconstruction_times[mask_ip_valid].max())
         timebase = make_uniform_1kHz_timebase(ip_end_time)
 
         ds_thomson_native = _thomson_dataset(shot, sources.thomson, timebase)
@@ -367,9 +376,6 @@ class TCVDataWorkflow(DataWorkflow):
             )
             return None
 
-        liuqe = sources.liuqe
-        r0 = liuqe["r0"]
-        ds_equilibrium_liuqe = liuqe_geqdsk_dataset(liuqe, shot)
         ds_equilibrium = snap_to_grid(ds_equilibrium_liuqe, timebase)
         ds_equilibrium_0d = _equilibrium_0d_dataset(
             shot, signals, ds_equilibrium, timebase
@@ -498,14 +504,14 @@ def _equilibrium_0d_dataset(
     Args:
         shot: Shot number being read.
         signals: The DEFUSE 0D signals, every REQUIRED_DEFUSE_SIGNALS among them.
-        ds_equilibrium: The GEQDSK block snapped onto the timebase, for the LIUQE current.
+        ds_equilibrium: The GEQDSK block snapped onto the timebase, for the LIUQE current and vacuum field.
         timebase: Uniform 1 kHz timebase [s].
 
     Returns:
         Dataset of the LIUQE_SOURCES signals and beta_tor_norm on dim "idx", with "time" and "shot" coords.
     """
     snapped = {}
-    for raw_name in (*LIUQE_SOURCES, ZERO_D_SOURCES["b0"]):
+    for raw_name in LIUQE_SOURCES:
         signal = signals[raw_name]
         snapped_by_name = snap_signals_to_grid(
             shot, signal.time, {raw_name: signal.values}, timebase
@@ -515,11 +521,12 @@ def _equilibrium_0d_dataset(
         store_name: snapped[raw_name] for raw_name, store_name in LIUQE_SOURCES.items()
     }
     current = ds_equilibrium["current"].values
+    bcentr = ds_equilibrium["bcentr"].values
     data["beta_tor_norm"] = normalized_beta(
         snapped["Wtot"],
         snapped["VOL"],
         snapped["a_minor"],
-        snapped[ZERO_D_SOURCES["b0"]],
+        bcentr,
         current,
     )
     return xr.Dataset(
@@ -540,8 +547,8 @@ def _zero_d_dataset(
     PradTot held for at least PRAD_TOT_HOLD_FLOOR_S.
     The fringe jumps of NEavg are removed from its raw samples first (remove_fringe_jumps, non-causal).
     The 0D signals of the reconstruction are in _equilibrium_0d_dataset,
-    and power_ohm comes from the LIUQE block (DataWorkflow.add_equilibrium_signals).
-    Plasma current and toroidal field keep their source sign.
+    and ip, b0, and power_ohm come from the LIUQE block (DataWorkflow.add_equilibrium_signals).
+    The measured plasma current keeps its source sign.
 
     Args:
         shot: Shot number being read.
@@ -591,7 +598,8 @@ def _zero_d_dataset(
         power_MW = np.where(mask_any_finite, power_summed_MW, np.nan)
         data[store_name] = power_MW * 1e6
     # TCV has no ICRF or lower hybrid
-    data.update(absent_heating_powers(data["ip"], ("power_ic", "power_lh")))
+    powers_absent = absent_heating_powers(timebase, ("power_ic", "power_lh"))
+    data.update(powers_absent)
 
     return xr.Dataset(
         data_vars={name: ("idx", values) for name, values in data.items()},

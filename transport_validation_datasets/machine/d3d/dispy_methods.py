@@ -16,7 +16,6 @@ from disruption_py.settings.nickname_setting import (
     NicknameSettingParams,
 )
 from loguru import logger
-from scipy.constants import mu_0
 
 from transport_validation_datasets.dispy_utils import (
     UniformTimebaseSetting,
@@ -33,10 +32,6 @@ from transport_validation_datasets.machine.generic import (
 
 # Major radius EFIT gives the vacuum toroidal field at (its rzero), the store's r0 [m]
 R0 = 1.6955
-# b0 = mu0 N I / (2 pi R0) of the N = 144 turn TF coil from its current bcoil [A], the EFIT bcentr formula.
-# PTDATA bt is not used, it reads 2.4-2.8 percent above this at a reference radius nowhere documented.
-TF_COIL_TURNS = 144
-BCOIL_TO_B0 = mu_0 * TF_COIL_TURNS / (2 * np.pi * R0)
 
 # A shot whose EFIT median step exceeds this is not a 1 kHz reconstruction and is skipped [ms]
 EFIT_MAX_STEP_MS = 1.5
@@ -189,44 +184,26 @@ class D3DMethods:
     NORMALIZED_BETA_NODES = ["wmhd", "volume", "aminor", "bcentr", "ipmhd"]
 
     @staticmethod
-    @physics_method(columns=["ip"], tokamak=Tokamak.D3D)
+    @physics_method(columns=["ip_measured"], tokamak=Tokamak.D3D)
     def get_plasma_current(params: PhysicsMethodParams):
-        """Measured plasma current [A] (PTDATA ip), signed.
+        """Retrieve the measured plasma current [A] (PTDATA ip), signed.
 
         The node of the built-in get_ip_parameters, which interpolates it.
+        The stored ip is the EFIT current (DataWorkflow.add_equilibrium_signals),
+        and this one is read only to compare with it (current_mismatch_note).
 
         Args:
             params: disruption-py physics method parameters for the shot.
 
         Returns:
-            {"ip": (n_t,)} on the timebase.
+            {"ip_measured": (n_t,)} on the timebase.
         """
         ip, ip_time_ms = params.mds_conn.get_data_with_dims(
             f"ptdata('ip', {params.shot_id})"
         )
         ip_time = ip_time_ms / 1e3
         ip_on_timebase = signal_on_grid(ip_time, ip, params.times)
-        return {"ip": ip_on_timebase}
-
-    @staticmethod
-    @physics_method(columns=["b0"], tokamak=Tokamak.D3D)
-    def get_toroidal_field(params: PhysicsMethodParams):
-        """Vacuum toroidal field at R0 [T], mu0 144 bcoil / (2 pi R0) from the TF coil current (PTDATA bcoil).
-
-        That is how EFIT computes bcentr, and the two agree to 0.01 percent, but bcoil has no EFIT dropouts.
-
-        Args:
-            params: disruption-py physics method parameters for the shot.
-
-        Returns:
-            {"b0": (n_t,)} on the timebase.
-        """
-        bcoil, bcoil_time_ms = params.mds_conn.get_data_with_dims(
-            f"ptdata('bcoil', {params.shot_id})"
-        )
-        bcoil_time = bcoil_time_ms / 1e3
-        bcoil_on_timebase = signal_on_grid(bcoil_time, bcoil, params.times)
-        return {"b0": bcoil_on_timebase * BCOIL_TO_B0}
+        return {"ip_measured": ip_on_timebase}
 
     @staticmethod
     @physics_method(columns=["wmhd", "volume", "beta_tor_norm"], tokamak=Tokamak.D3D)

@@ -40,7 +40,7 @@ from transport_validation_datasets.workflow import DataWorkflow, DeviceSettings
 # The units and IMAS paths of the store signals come from store_schema.STORE_SIGNAL_ATTRS.
 SIGNAL_ATTRS = {
     "ip": {
-        "description": "Plasma current, magnetics ip (Rogowski coil), signed, mean of each 1 ms grid step",
+        "description": "Plasma current from the EFIT reconstruction (g-eqdsk cpasma), signed, held from the last usable reconstruction",
     },
     "n_e_line_average": {
         "description": (
@@ -62,10 +62,13 @@ SIGNAL_ATTRS = {
         "description": "Lower hybrid net heating power (LH netpow), mean of each 1 ms grid step, zero outside its record",
     },
     "b0": {
-        "description": "Vacuum toroidal field at r0, magnetics btor, signed, mean of each 1 ms grid step",
+        "description": (
+            "Vacuum toroidal field at r0 from the EFIT reconstruction (g-eqdsk bcentr), signed, "
+            "held from the last usable reconstruction"
+        ),
     },
     "r0": {
-        "description": "Reference major radius btor is quoted at, the fixed 0.66 m where EFIT quotes bcentr (RZERO)",
+        "description": "Reference major radius b0 is given at, the fixed 0.66 m where EFIT quotes bcentr (RZERO)",
     },
     "beta_tor_norm": {
         "description": (
@@ -86,9 +89,7 @@ SIGNAL_ATTRS = {
     },
 }
 
-# Major radius the magnetics btor is quoted at, the store's r0 [m].
-# The raw btor, with no pre-shot baseline subtracted, matches EFIT bcentr to 0.9991-0.9998 (median of 6 shots),
-# and EFIT quotes bcentr at rcentr, stored as RZERO = 0.66 m.
+# Major radius EFIT quotes bcentr at, rcentr of the GEQDSK block (RZERO), r0 of the store [m]
 R0 = 0.66
 
 # C-Mod channel screens in the fit units, Te [keV] and ne [1e20 m^-3], see prepare_fit_input
@@ -233,7 +234,7 @@ class CModDataWorkflow(DataWorkflow):
         """Read one shot from MDSplus, through disruption-py, into standardized signals.
 
         Four retrievals rather than one, because their native timebases differ.
-        The fast diagnostics (Ip, B0, density, powers) are averaged over each 1 ms grid step from their own faster native data.
+        The fast diagnostics (measured Ip, density, and powers) are averaged over each 1 ms grid step from their faster native data.
         The EFIT reconstruction and Thomson scattering are snapped onto the grid without interpolation,
         so grid times between their real samples hold NaN.
         The EFIT 0D signals (stored energy, shaping) are snapped too,
@@ -289,8 +290,7 @@ class CModDataWorkflow(DataWorkflow):
         """Rename signals to IMAS-like names, keeping freeqdsk names for EFIT signals.
 
         All signals stay in SI units.
-        ip and b0 keep the sign of their source, the GEQDSK signals carry the COCOS convention.
-        b0 is btor as read, the vacuum field at R0, which the r0 attribute carries.
+        ip_measured keeps the sign of its source, the GEQDSK signals carry the COCOS convention.
 
         Args:
             ds: Merged dataset with disruption-py signal names.
@@ -302,7 +302,6 @@ class CModDataWorkflow(DataWorkflow):
         # disruption-py signal name -> IMAS-like name
         imas_rename = {
             # summary/global_quantities
-            "bt": "b0",
             "wmhd": "energy_mhd",
             "p_rad": "power_radiated",
             # summary/heating_current_drive
@@ -329,7 +328,10 @@ class CModDataWorkflow(DataWorkflow):
         ds.attrs["r0"] = R0
 
         # C-Mod has no NBI or ECH
-        ds = ds.assign(absent_heating_powers(ds["ip"], ("power_nbi", "power_ec")))
+        powers_absent = absent_heating_powers(
+            ds["ip_measured"], ("power_nbi", "power_ec")
+        )
+        ds = ds.assign(powers_absent)
         apply_signal_attrs(ds, self.signal_attrs)
 
         return ds
@@ -566,8 +568,7 @@ def _get_fast_dataset(shot: int, efit_tree: str) -> xr.Dataset | None:
         retrieval returned no data.
     """
     fast_methods = [
-        "get_plasma_current",  # ip
-        "get_toroidal_field",  # bt, the vacuum field at 0.66 m
+        "get_plasma_current",  # ip_measured
         "get_line_integral_density",  # tci_nl_04 [m^-2]
         "get_radiated_power",  # p_rad
         # p_icrf, p_lh (lower hybrid heating on C-Mod, NOT the L-H threshold power as on TCV)

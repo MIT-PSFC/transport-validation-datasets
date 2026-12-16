@@ -487,9 +487,10 @@ def test_live_single_shot(tmp_path):
 
     assert ds is not None, f"shot {shot} could not be read, see the log"
     assert "mdsthin" in sys.modules or "MDSplus" in sys.modules
-    ip_peak = float(np.abs(ds["ip"]).max())
+    ip_peak = float(np.abs(ds["current"]).max())
     assert 3e5 < ip_peak < 2.5e6
-    assert 1.0 < float(np.abs(ds["b0"]).median()) < 2.5
+    assert 1.0 < float(np.abs(ds["bcentr"]).median()) < 2.5
+    assert 3e5 < float(np.abs(ds["ip_measured"]).max()) < 2.5e6
     assert 0.5 < float(ds["minor_radius"].median()) < 0.7
     assert 1e19 < float(ds["n_e_line_average"].median()) < 1.5e20
     assert ds.attrs["cocos"] in (1, 3, 5, 7)

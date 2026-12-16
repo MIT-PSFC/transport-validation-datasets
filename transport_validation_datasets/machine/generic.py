@@ -143,11 +143,17 @@ DATASET_EQUILIBRIUM_SIGNALS = tuple(
     if name not in ("r_grid", "z_grid", "psi_idx", "boundary_idx", "limiter_idx")
 )
 
+# Store name -> GEQDSK block variable, the 0D signals copied from the block on every device.
+# They share the COCOS of the block, so ip and b0 carry its signs.
+EQUILIBRIUM_BLOCK_0D_SOURCES = {"ip": "current", "b0": "bcentr"}
+
 # The 0D signals taken from the equilibrium reconstruction, on every device.
-# A device leaves them on the grid times their reconstructions land on,
-# and the unprocessed stage holds them from the last usable one (hold_from_usable_reconstructions).
+# add_equilibrium_signals copies the EQUILIBRIUM_BLOCK_0D_SOURCES from the block,
+# and a device places the rest on the grid times of their reconstructions.
+# The unprocessed stage holds them all from the last usable reconstruction (hold_from_usable_reconstructions).
 # power_ohm is derived from the usable reconstructions and held the same way before it is smoothed (ohmic_power_on_grid).
 EQUILIBRIUM_0D_SIGNALS = (
+    *EQUILIBRIUM_BLOCK_0D_SOURCES,
     "energy_mhd",
     "beta_tor_norm",
     "volume",
@@ -1078,13 +1084,18 @@ def greenwald_fraction(ip, minor_radius, n_e_line_average):
 
 
 def end_of_shot_index(
-    ip_magnitude: np.ndarray, times: np.ndarray, ip_min: float, end_margin: float
+    ip_magnitude: np.ndarray,
+    times: np.ndarray,
+    ip_min: float,
+    end_margin: float,
+    reconstruction_usable: np.ndarray,
 ) -> int | None:
     """Index of the first grid time the end-of-shot cut removes.
 
-    The plasma ends at the last grid time with |ip| at or above ip_min,
-    since a record can hold ip near 0 long after the plasma is gone.
-    Everything after end_margin before that is cut, to leave out the termination, often a disruption.
+    The plasma ends at the last grid time with |ip| at or above ip_min, at or before the last usable reconstruction.
+    ip is the reconstruction current held from the usable reconstructions,
+    so past the last one it repeats a value the reconstructions of the current quench did not confirm.
+    Everything after end_margin before that end is cut, to leave out the termination, often a disruption.
     The margin is counted in grid steps, so float round-off in the times never moves the cut.
 
     Args:
@@ -1092,12 +1103,19 @@ def end_of_shot_index(
         times: (n_t,) the grid [s].
         ip_min: The ip min_filter threshold [A].
         end_margin: Margin before the end of the plasma [s].
+        reconstruction_usable: (n_t,) True at the usable reconstructions (usable_reconstructions).
 
     Returns:
-        The index, or None when |ip| never reaches ip_min.
+        The index, or None when |ip| never reaches ip_min at or before the last usable reconstruction.
     """
+    if not reconstruction_usable.any():
+        return None
+    indices_usable = np.flatnonzero(reconstruction_usable)
+    index_last_usable = indices_usable[-1]
+    grid_index = np.arange(times.size)
+    mask_reconstructed = grid_index <= index_last_usable
     with np.errstate(invalid="ignore"):
-        mask_plasma = ip_magnitude >= ip_min
+        mask_plasma = mask_reconstructed & (ip_magnitude >= ip_min)
     if not mask_plasma.any():
         return None
     last_plasma_idx = int(np.flatnonzero(mask_plasma)[-1])
@@ -1209,17 +1227,22 @@ def kept_span(keep: np.ndarray, times: np.ndarray) -> float:
     return float(kept_times[-1] - kept_times[0])
 
 
-def absent_heating_powers(ip, names: tuple[str, ...]) -> dict:
-    """Zero power records for the heating systems a device does not have, NaN where ip is.
+def absent_heating_powers(template, names: tuple[str, ...]) -> dict:
+    """Zero power records for the heating systems a device does not have, 0 at every grid time.
 
     Args:
-        ip: The plasma current on the grid, an array or DataArray.
+        template: A signal on the grid, an array or DataArray, for its shape and dims alone.
         names: The store names of the absent heating powers.
 
     Returns:
-        {name: ip * 0.0} for each name.
+        {name: zeros shaped like template} for each name, a DataArray without attributes for a DataArray template.
     """
-    return {name: ip * 0.0 for name in names}
+    if isinstance(template, xr.DataArray):
+        power_zero = xr.zeros_like(template, dtype=float)
+        power_zero.attrs = {}
+    else:
+        power_zero = np.zeros(np.shape(template))
+    return {name: power_zero.copy() for name in names}
 
 
 def usable_psi_ranges(simagx: np.ndarray, sibdry: np.ndarray) -> np.ndarray:

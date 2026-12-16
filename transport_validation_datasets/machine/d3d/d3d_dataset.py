@@ -48,18 +48,17 @@ from transport_validation_datasets.workflow import DataWorkflow, DeviceSettings
 # The 0D retrieval, custom methods only (dispy_methods.D3DMethods).
 # The measured signals are placed on the timebase causally, the EFIT scalars snapped onto it.
 ZERO_D_RUN_METHODS = [
-    "get_plasma_current",  # ip
-    "get_toroidal_field",  # b0
+    "get_plasma_current",  # ip_measured
     "get_efit_scalars",  # wmhd, volume, beta_tor_norm
     "get_line_average_density",  # n_e_line_average
     "get_radiated_power",  # p_rad
     "get_heating_powers",  # p_nbi, p_ech
     "get_boundary_parameters",  # aminor, rsurf, kappa, tritop, tribot
 ]
-# Standardized name -> disruption-py column, SI. ip and b0 keep their source sign.
+# Standardized name -> disruption-py column, SI. ip_measured keeps its source sign.
+# ip and b0 are the EFIT cpasma and bcentr, copied from the GEQDSK block (DataWorkflow.add_equilibrium_signals).
 ZERO_D_SOURCES = {
-    "ip": "ip",
-    "b0": "b0",
+    "ip_measured": "ip_measured",
     "energy_mhd": "wmhd",
     "beta_tor_norm": "beta_tor_norm",
     "volume": "volume",
@@ -105,9 +104,17 @@ DEFAULT_IDA_DATABASES = [
 
 # Per-variable attributes. The store signals take their units and refs from STORE_SIGNAL_ATTRS.
 SIGNAL_ATTRS = {
-    "ip": {"description": "Measured plasma current, signed (PTDATA ip)"},
+    "ip": {
+        "description": (
+            "Plasma current from the 1 kHz DISPY EFIT (g-eqdsk cpasma), signed, "
+            "held from the last usable reconstruction"
+        ),
+    },
     "b0": {
-        "description": "Vacuum toroidal field at r0, mu0 144 bcoil / (2 pi r0) from the TF coil current (PTDATA bcoil)",
+        "description": (
+            "Vacuum toroidal field at r0 from the 1 kHz DISPY EFIT (g-eqdsk bcentr), signed, "
+            "held from the last usable reconstruction"
+        ),
     },
     "r0": {
         "description": "Reference major radius b0 is given at, the fixed 1.6955 m where EFIT quotes bcentr (rcentr)"
@@ -222,8 +229,8 @@ class D3DDataWorkflow(DataWorkflow):
     # often stepping down over 30-50 ms, while the largest normal sawtooth crash (203540) falls 0.47.
     # The smallest labeled crash loses 0.26 MJ, so the 100 kJ floor only keeps low-energy shots' noise out.
     energy_crash_filter = {"window": 0.05, "drop_over_peak": 0.5, "min_drop": 1e5}
-    # ip reads near 0 well past the end of the plasma, so the end is the last ip above its threshold.
-    # A disruption's thermal quench can land ~60 ms before that end (199122).
+    # The plasma ends at the last grid time with ip above its threshold.
+    # The thermal quench of a disruption can come ~60 ms before that end (199122).
     end_margin = 0.1
     failure_margin = 0.1
     min_radiated_fraction = 0.025
@@ -304,7 +311,10 @@ class D3DDataWorkflow(DataWorkflow):
         }
         ds = ds.rename(rename)
         # DIII-D's ICRF is unused in these campaigns and it has no lower hybrid
-        ds = ds.assign(absent_heating_powers(ds["ip"], ("power_ic", "power_lh")))
+        powers_absent = absent_heating_powers(
+            ds["ip_measured"], ("power_ic", "power_lh")
+        )
+        ds = ds.assign(powers_absent)
         # Added to disruption-py's source stamp, not in place of it
         ds.attrs.update(
             {

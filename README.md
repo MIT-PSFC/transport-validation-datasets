@@ -66,6 +66,8 @@ Both are built beside the old store (`<name>.partial.zarr`) and replace it only 
 A shot that raises while stacking fails the stack and raises an error to be triaged.
 
 The timebase is the unprocessed data's uniform 1 kHz grid.
+It starts at 0 and ends at the last reconstruction of the shot,
+on TCV the last whose |Ip| passes the ip `min_filter` threshold and on MAST the last above 100 kA (`SHOT_WINDOW_MIN_IP`).
 `time_idx` is the grid dimension, so shots of different lengths pad to a common size,
 and the `time` variable carries the times themselves.
 
@@ -80,11 +82,9 @@ A device's `profile_max_hold` setting caps the hold instead.
 The GEQDSK block of a reconstruction is held for at most `MAX_HOLD_PERIODS` (1.5) periods of the reconstruction clock,
 or `EQUILIBRIUM_HOLD_FLOOR` (10 ms) when that is longer, so a few missing reconstructions do not cut the shot,
 and nothing is carried across the end of the shot or a stretch the filtering cut away.
-The 0D signals taken from the reconstruction (`EQUILIBRIUM_0D_SIGNALS`: energy_mhd, beta_tor_norm, volume, and the shape)
+The 0D signals taken from the reconstruction (`EQUILIBRIUM_0D_SIGNALS`: ip, b0, energy_mhd, beta_tor_norm, volume, and the shape)
 hold the last usable reconstruction until the next one, with no limit (`hold_from_usable_reconstructions`),
 so they change exactly where `fresh_equilibrium` is 1.
-b0 is not one of them, it is the vacuum field of the measured toroidal field coil current
-(on TCV LIUQE's rBt / r0, the field of the TF current LIUQE takes as input, on the reconstruction clock).
 
 | Group | Signals | Dimensions |
 | ------ | ------ | ------ |
@@ -100,7 +100,7 @@ The profiles are fit on rho_tor_norm from 0 to 1.6, so every fit anchor is on th
 The fit files, the stores, and the IMAS export keep profiles out to rho_tor_norm 1.1.
 
 The heating powers are the launched powers (IMAS `power_launched_*`), not the absorbed ones.
-A heating system the device does not have is zero, so the devices share one schema.
+A heating system the device does not have is zero at every grid time (`absent_heating_powers`), so the devices share one schema.
 The power signals (power_ohm/radiated/nbi/ic/lh/ec) are clipped at zero since source records often dip negative
 (bolometer baseline drift, channel pickup), and no heating or radiated power is physically negative.
 
@@ -120,19 +120,24 @@ One sampled slower is held forward from its last finite sample for at most `MAX_
 The 0D signals taken from the reconstruction are held as above instead.
 Derivatives are backward differences.
 
-b0 is the vacuum toroidal field at the fixed major radius r0, as IMAS defines it:
-the magnetics btor at 0.66 m on C-Mod,
-mu0 24 I_TF / (2 pi r0) from the toroidal field coil current `amc/tf_current` on MAST, at EFIT's bvac_r of 1.0 m,
-which is the field EFIT's bvac_val gives (just at a faster timebase),
-LIUQE's rBt / r0 at 0.88 m on TCV (DEFUSE BZERO),
-and mu0 144 bcoil / (2 pi r0) at 1.6955 m on DIII-D (PTDATA bcoil, EFIT's bcentr formula).
-ip and b0 keep their source sign.
-The cocos variable is the GEQDSK block's convention, identified from the block's own current and field, which ip and b0 need not share.
+ip and b0 are the plasma current and the vacuum toroidal field of the reconstruction,
+copied from the `current` and `bcentr` of its GEQDSK block (`EQUILIBRIUM_BLOCK_0D_SOURCES`).
+b0 is the field at the fixed major radius r0 = rcentr, as IMAS defines it:
+EFIT cpasma and bcentr at 0.66 m on C-Mod,
+efm plasma_current_c and bvac_val at the bvac_r of 1.0 m on MAST,
+LIUQE Ip and rBt / r0 at 0.88 m on TCV,
+and the DISPY EFIT cpasma and bcentr at 1.6955 m on DIII-D.
+They share the sign convention of the block, the cocos variable, identified from the current and field of the block.
+The measured plasma current is read only to compare with ip, and is not stored.
+An accepted shot whose measured and reconstruction current magnitudes differ by more than 5 percent of the reconstruction |ip|
+(`CURRENT_MISMATCH_WARN_FRACTION`) at a kept grid time with a usable reconstruction
+is logged with the largest difference and the fraction of those times past it (`current_mismatch_note`).
+The threshold is relative, since C-Mod EFIT cpasma reads about 1 percent above magnetics ip.
 beta_tor_norm is normalized as IMAS defines it, 100 beta_tor a |b0| / |Ip|[MA] with beta_tor = 2 mu0 <p> / b0^2 and b0 at r0.
 Every device builds it the same way (`generic.normalized_beta`),
 from the reconstruction's own stored energy and volume, <p> = 2 W / (3 V), with its own a, b0 and Ip:
 EFIT wplasm, vout, aout, bcentr and cpasma on C-Mod, efm plasma_energy, plasma_volume, minor_radius, bvac_val and plasma_current_c on MAST,
-DEFUSE Wtot, VOL, a_minor and BZERO with the LIUQE current on TCV,
+DEFUSE Wtot, VOL, and a_minor with LIUQE rBt / r0 and Ip on TCV,
 and the DISPY EFIT wmhd, volume, aminor, bcentr and ipmhd on DIII-D.
 No reconstruction provides a betan calculated in the same way as IMAS's:
 C-Mod's EFIT betan takes |btaxp|, the total field at the magnetic axis,
@@ -183,10 +188,11 @@ A failed grid time before the end-of-shot cut also cuts the `failure_margin` bef
 (30 ms on MAST, 50 ms on C-Mod and TCV, 100 ms on DIII-D), so a segment that ends on a failure leaves out its lead-up:
 
 1. A shot in `shot_blacklist` or numbered below `first_shot` is skipped before its source is read (`excluded_shot_reason`).
-2. The reconstruction's 0D signals are held and power_ohm is derived (`add_equilibrium_signals`).
-3. End of shot (`end_of_shot_index`): the plasma ends at the last grid time with |ip| at or above its `min_filter` threshold,
-   and everything after `end_margin` (30 ms on TCV and MAST, 50 ms on C-Mod, 100 ms on DIII-D) before that is cut.
-   A shot whose |ip| never reaches the threshold is rejected.
+2. ip and b0 are copied from the GEQDSK block, the 0D signals of the reconstruction are held, and power_ohm is derived (`add_equilibrium_signals`).
+3. End of shot (`end_of_shot_index`): the plasma ends at the last grid time with the reconstruction |ip| at or above its `min_filter` threshold,
+   at or before the last usable reconstruction, since past it the held |ip| repeats a value no reconstruction confirmed.
+   Everything after `end_margin` (30 ms on TCV and MAST, 50 ms on C-Mod, 100 ms on DIII-D) before that end is cut.
+   A shot whose |ip| never reaches the threshold by the last usable reconstruction is rejected.
 4. Every 0D signal must be finite, every `min_filter` signal at or above its threshold
    (ip compared as |ip|), and every `max_filter` signal at or below it, on the raw samples.
    The max filters take `greenwald_fraction` = n_e_line_average / n_GW with n_GW = Ip / (pi a^2),
@@ -314,7 +320,7 @@ indicating a large change in the Thomson density calibration.
 - **power_ohm is the reconstruction's.** Its loop voltage is the boundary flux derivative of the equilibrium, not a flux loop,
   so it carries the reconstruction's flux noise (dW_pol/dt averaged over 10 ms, the result smoothed over 5 ms).
   Chosen as a reasonable tradeoff for a consistent definition.
-- **MAST summary signals.** The level 2 summary group is FAIR-MAST's own 1 kHz resampling of ip, n_e_line_average, power_radiated and power_nbi,
+- **MAST summary signals.** The level 2 summary group is the FAIR-MAST 1 kHz resampling of n_e_line_average, power_radiated, and power_nbi,
   whose causality this package does not verify.
 - **EFIT `pres` goes slightly negative near the edge**, in 60 percent of C-Mod slices, down to ~2 percent of the core pressure.
   It is an artifact of the EFIT basis functions.
@@ -526,7 +532,7 @@ Without a shotlist file the device's own list is used
 (C-Mod queries its SQL summary table, MAST reads the list shipped with the package).
 
 The MAST list holds the M7-M9 shots whose stores carry every signal the workflow reads,
-whose plasma current passes the ip gates for at least `min_pulse_length`,
+whose reconstruction current passes the ip gates of the workflow for at least `min_pulse_length`,
 and whose Thomson chord passes within rho_tor_norm 0.1 of the magnetic axis for over 80% of that window.
 The CSV records why each shot was rejected, and a rerun with it retries only the shots that could not be read:
 
@@ -570,6 +576,6 @@ uv run python -m transport_validation_datasets.cli cmod /path/to/scenarios_avg_d
 | Device | Source | Shotlist | Notes |
 | ------ | ------ | -------- | ----- |
 | C-Mod | MDSplus through disruption-py | 2016 campaign from the C-Mod SQL summary table (Ip above 100 kA, pulse above 0.5 s), kept only on days with blessed Thomson data | Needs to run somewhere with MDSplus tree access. A shot needs both the core and the edge Thomson system, the edge samples placed on the core's laser pulses one by one. |
-| MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles, amc for the toroidal field coil current), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1678 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
-| DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip and bcoil, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc) and the full GEQDSK block of the shot's DISPY EFIT run (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
+| MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1678 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
+| DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip for the current check, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc) and the full GEQDSK block of the DISPY EFIT run of the shot (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
 | TCV | DEFUSE exports (`TCVno{shot}.h5`, MATLAB v7.3, h5py): the 0D signals and the raw Thomson channels (`SIG/{Te_rho,Ne_rho}/signal/raw`, the vertical chord at R = 0.9 m). The LIUQE reconstructions of the MEQ databases (`TCV{shot}_meqdb.mat`) as the full GEQDSK block (`liuqe_geqdsk_dataset`) | Every shot with both, 964 from 60001 to 82878 | Runs where the PSFC NFS is mounted. Internal store only. DEFUSE's own spline fits are not read |

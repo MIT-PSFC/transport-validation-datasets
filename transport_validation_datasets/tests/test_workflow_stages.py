@@ -64,6 +64,8 @@ DEFAULT_ZERO_D = {
     "power_ic": 0.0,
     "power_lh": 0.0,
     "power_ec": 0.0,
+    # Not stored, read only by current_mismatch_note
+    "ip_measured": 1.0e6,
 }
 
 # Dummy shot numbers used throughout the tests

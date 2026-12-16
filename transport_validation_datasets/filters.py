@@ -33,6 +33,11 @@ ENERGY_PEAK_PERCENTILE = 99
 # Held reconstructions step W by up to ~10 kJ (MAST) within it, more than the input of a few ms covers.
 ENERGY_SANITY_START_WINDOW = 0.02
 
+# Difference of the measured and reconstruction current magnitudes, as a fraction of the reconstruction |ip|,
+# that is worth a warning, see current_mismatch_note.
+# Relative, since C-Mod EFIT cpasma reads about 1 percent above magnetics ip, 10 to 20 kA at 1 MA.
+CURRENT_MISMATCH_WARN_FRACTION = 0.05
+
 
 def filter_inputs(ds: xr.Dataset) -> xr.Dataset:
     """The signals min_filter and max_filter judge, with ip as its magnitude and the derived greenwald_fraction.
@@ -116,11 +121,12 @@ def slice_filter_mask(
     energy_crash_filter: dict[str, float],
     end_margin: float,
     failure_margin: float,
+    reconstruction_usable: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, int] | None:
     """The grid times of one shot that pass the per-time checks of the filter spec.
 
     Every check cuts the grid times it fails out as a gap:
-    the end of the shot (end_of_shot_index on |ip| and its min_filter threshold),
+    the end of the shot (end_of_shot_index on |ip|, its min_filter threshold, and the last usable reconstruction),
     a DATASET_0D_SIGNALS signal that is not finite,
     a min_filter signal below its threshold or a max_filter signal above it, judged on filter_inputs,
     a transient_filter signal above its threshold after its own centered boxcar,
@@ -138,16 +144,19 @@ def slice_filter_mask(
         energy_crash_filter: energy_crash_mask's window [s], drop_over_peak and min_drop [J], empty for no crash check.
         end_margin: Margin cut before the end of the plasma [s].
         failure_margin: Margin cut before every failed grid time [s].
+        reconstruction_usable: (n_t,) True at the usable reconstructions (usable_reconstructions).
 
     Returns:
         (mask_valid, mask_transient, end_cut_index):
         the grid times that pass (the failure margins cut), the transients among them,
         and the index of the first grid time the end-of-shot cut removes.
-        None when |ip| never reaches its min_filter threshold.
+        None when |ip| never reaches its min_filter threshold at or before the last usable reconstruction.
     """
     ds_filter_inputs = filter_inputs(ds)
     ip_magnitude = ds_filter_inputs["ip"].values
-    end_cut_index = end_of_shot_index(ip_magnitude, times, min_filter["ip"], end_margin)
+    end_cut_index = end_of_shot_index(
+        ip_magnitude, times, min_filter["ip"], end_margin, reconstruction_usable
+    )
     if end_cut_index is None:
         return None
     grid_index = np.arange(times.size)
@@ -378,6 +387,58 @@ def energy_sanity_reason(ds: xr.Dataset) -> str | None:
         f"energy_mhd rises {1e-3 * balance['energy_rise']:.1f} kJ from its start level to its peak level "
         f"between {balance['time_start']:.3f} s and {balance['time_peak']:.3f} s, "
         f"more than the {1e-3 * balance['energy_input']:.1f} kJ of input power put in"
+    )
+
+
+def current_mismatch_note(
+    ds: xr.Dataset, kept_mask: np.ndarray, reconstruction_usable: np.ndarray
+) -> str | None:
+    """Compare the measured current with the reconstruction current at the kept reconstructions, for a warning only.
+
+    ip is the reconstruction current every filter and the store use,
+    and ip_measured is the measured current, read for this check alone.
+    Only the kept grid times with a usable reconstruction are compared,
+    so the hold of ip between reconstructions does not count as a difference.
+    Their magnitudes are compared, so a difference in sign convention does not count,
+    and the difference is taken as a fraction of the reconstruction |ip|.
+    A time without a measured current is left out.
+
+    Args:
+        ds: One shot's dataset on its grid, on its time dimension alone, with ip and ip_measured.
+        kept_mask: (n_t,) True at the kept times.
+        reconstruction_usable: (n_t,) True at the usable reconstructions (usable_reconstructions).
+
+    Returns:
+        The largest fractional difference and the fraction of the compared times past CURRENT_MISMATCH_WARN_FRACTION,
+        or None when none is past it.
+    """
+    mask_kept_reconstructed = kept_mask & reconstruction_usable
+    ip = ds["ip"].values
+    ip_measured = ds["ip_measured"].values
+    ip_kept = ip[mask_kept_reconstructed]
+    ip_measured_kept = ip_measured[mask_kept_reconstructed]
+    ip_magnitude = np.abs(ip_kept)
+    ip_measured_magnitude = np.abs(ip_measured_kept)
+    current_difference = np.abs(ip_measured_magnitude - ip_magnitude)
+    # The min_filter ip threshold keeps |ip| well above 0 at every kept time
+    current_fraction = current_difference / ip_magnitude
+    mask_measured = np.isfinite(current_fraction)
+    difference_compared = current_difference[mask_measured]
+    fraction_compared = current_fraction[mask_measured]
+    mask_past_warn = fraction_compared > CURRENT_MISMATCH_WARN_FRACTION
+    if not mask_past_warn.any():
+        return None
+    index_largest = np.argmax(fraction_compared)
+    fraction_largest = fraction_compared[index_largest]
+    difference_largest = difference_compared[index_largest]
+    n_past_warn = mask_past_warn.sum()
+    n_compared = difference_compared.size
+    fraction_past_warn = n_past_warn / n_compared
+    return (
+        f"|ip_measured| and the reconstruction |ip| differ by up to {100 * fraction_largest:.1f} percent of |ip| "
+        f"({1e-3 * difference_largest:.1f} kA), "
+        f"more than {100 * CURRENT_MISMATCH_WARN_FRACTION:.0f} percent at {100 * fraction_past_warn:.1f} percent "
+        f"of the {n_compared} kept reconstructions"
     )
 
 

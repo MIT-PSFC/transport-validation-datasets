@@ -170,38 +170,22 @@ class CmodPlasmaMethods:
     """
 
     @staticmethod
-    @physics_method(columns=["ip"], tokamak=Tokamak.CMOD)
+    @physics_method(columns=["ip_measured"], tokamak=Tokamak.CMOD)
     def get_plasma_current(params: PhysicsMethodParams):
-        r"""Plasma current, magnetics \ip, signed.
+        r"""Retrieve the measured plasma current, magnetics \ip, signed.
+
+        The stored ip is the EFIT current (DataWorkflow.add_equilibrium_signals),
+        and this one is read only to compare with it (current_mismatch_note).
 
         Args:
             params: disruption-py physics method parameters for the shot.
 
         Returns:
-            Dict with ip [A] on the requested timebase.
+            Dict with ip_measured [A] on the requested timebase.
         """
         ip, ip_time = params.mds_conn.get_data_with_dims(r"\ip", tree_name="magnetics")
         ip_on_grid = signal_on_grid(ip_time, ip, params.times)
-        return {"ip": ip_on_grid}
-
-    @staticmethod
-    @physics_method(columns=["bt"], tokamak=Tokamak.CMOD)
-    def get_toroidal_field(params: PhysicsMethodParams):
-        r"""Vacuum toroidal field at 0.66 m, magnetics \btor, signed.
-
-        disruption-py reads it in get_n_equal_1_amplitude, which also needs the BP13 sensors.
-
-        Args:
-            params: disruption-py physics method parameters for the shot.
-
-        Returns:
-            Dict with bt [T] on the requested timebase.
-        """
-        btor, btor_time = params.mds_conn.get_data_with_dims(
-            r"\btor", tree_name="magnetics"
-        )
-        btor_on_grid = signal_on_grid(btor_time, btor, params.times)
-        return {"bt": btor_on_grid}
+        return {"ip_measured": ip_on_grid}
 
     @staticmethod
     @physics_method(columns=["tci_nl_04"], tokamak=Tokamak.CMOD)

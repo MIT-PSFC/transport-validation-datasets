@@ -140,7 +140,6 @@ def test_zero_d_signals_placed_causally_with_heating_summed():
     timebase = make_uniform_1kHz_timebase(0.5)
     fast_time = np.arange(0.0, 0.5, 1e-4)
     ip = DefuseSignal(time=fast_time, values=np.full(fast_time.size, -2e5))
-    b0 = DefuseSignal(time=fast_time, values=np.full(fast_time.size, -1.4))
     prad_time = np.array([0.017, 0.034, 0.051, 0.091, 0.108, 0.125])
     prad = DefuseSignal(time=prad_time, values=np.full(prad_time.size, 1e5))
     density_time, density_true, density_trace = _fir_trace(
@@ -152,7 +151,6 @@ def test_zero_d_signals_placed_causally_with_heating_summed():
     nbi2 = DefuseSignal(time=beam_time, values=np.full(beam_time.size, 0.25))
     signals = {
         "I_P": ip,
-        "BZERO": b0,
         "PradTot": prad,
         "NEavg": density,
         "NBI": nbi,

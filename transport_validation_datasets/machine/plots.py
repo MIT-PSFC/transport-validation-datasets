@@ -99,6 +99,7 @@ def plot_unprocessed_data(
     One plot with several subplots, in the following groups:
 
     1: ip (in MA) and b0 on left axis, energy_mhd (in MJ) on right axis
+    - Also has the measured current ip_measured dotted
     - Also has a vertical red line indicating the end margin time as identified by filter_and_plot
     2: n_e_line_average (in 10^20 m^-3) on left axis, beta_tor_norm on right axis
     - Also has green dots at the bottom for each time a profile is measured
@@ -155,6 +156,16 @@ def plot_unprocessed_data(
     ax_ip.plot(time, ip_ma, label=f"{ip_label} [MA]", color="cyan")
     _threshold_lines(ax_ip, min_filter, max_filter, "ip", 1e-6, "cyan")
     left_signals = [ip_ma]
+    ip_measured, ip_measured_label = _abs_if_negative(ds["ip_measured"])
+    ip_measured_ma = ip_measured / 1e6
+    ax_ip.plot(
+        time,
+        ip_measured_ma,
+        label=f"{ip_measured_label} [MA]",
+        color="cyan",
+        linestyle=":",
+    )
+    left_signals.append(ip_measured_ma)
     if "b0" in ds:
         b0, b0_label = _abs_if_negative(ds["b0"])
         ax_ip.plot(time, b0, label=f"{b0_label} [T]", color="magenta")
