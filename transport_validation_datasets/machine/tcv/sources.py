@@ -317,11 +317,13 @@ def read_liuqe(path: Path) -> dict[str, np.ndarray]:
         The LY fields t, Fx (n_z, n_r, n_t), FA, FB, rA, zA, Ip, rBt, lB, and LIUQE_0D_FIELDS (n_t,),
         TQ, PQ, TTpQ, PpQ, iqQ (n_q, n_t), LIUQE_LCFS_FIELDS at the LCFS (n_t,),
         the contour of the LCFS rB_lcfs, zB_lcfs (n_theta, n_t),
+        the measured plasma current LIUQE fits, LX.Ip as LX_Ip (n_t,) on the same clock t,
         and the machine description pQ (n_q,), rx (n_r,), zx (n_z,), rl, zl (n_lim,), and r0.
     """
     mat = scipy.io.loadmat(path, variable_names=["liuqe_data"], simplify_cells=True)
     liuqe = mat["liuqe_data"]
     reconstructions = liuqe["LY"]
+    measurements = liuqe["LX"]
     machine = liuqe["L"]
     grid = machine["G"]
     time = np.atleast_1d(np.asarray(reconstructions["t"], dtype=np.float64))
@@ -344,6 +346,8 @@ def read_liuqe(path: Path) -> dict[str, np.ndarray]:
     )
     for name in ("FA", "FB", "rA", "zA", "Ip", "rBt", "lB", *LIUQE_0D_FIELDS):
         fields[name] = np.asarray(reconstructions[name], dtype=np.float64).reshape(n_t)
+    ip_measured = np.asarray(measurements["Ip"], dtype=np.float64)
+    fields["LX_Ip"] = ip_measured.reshape(n_t)
     surfaces_shape = (rho_pol_surfaces.size, n_t)
     for name in ("TQ", "PQ", "TTpQ", "PpQ", "iqQ"):
         fields[name] = np.asarray(reconstructions[name], dtype=np.float64).reshape(

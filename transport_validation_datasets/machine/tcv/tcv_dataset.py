@@ -3,7 +3,7 @@
 - DEFUSE, one MATLAB v7.3 export per shot: the measured 0D signals and the raw Thomson channels.
 - MEQ databases: the LIUQE reconstructions, as the full GEQDSK block (sources.liuqe_geqdsk_dataset),
   whose flux map also places the Thomson channels in rho_tor_norm,
-  and the 0D signals of the reconstruction (LIUQE_SOURCES).
+  the 0D signals of the reconstruction (LIUQE_SOURCES), and the measured plasma current LIUQE fits (LX.Ip).
 DEFUSE's own spline fits of the profiles are not read, the channels are GP fit here like C-Mod's and MAST's.
 Only the shots with both a DEFUSE export and a MEQ database are built.
 TCV data has no release permission, so the datasets stop at the internal store (publishable False).
@@ -55,10 +55,10 @@ from transport_validation_datasets.store_schema import apply_signal_attrs
 from transport_validation_datasets.workflow import DataWorkflow, DeviceSettings
 
 # Standardized name -> measured DEFUSE signal, SI in DEFUSE, each placed causally (signal_on_grid).
-# ip_measured keeps its source sign (negative in the usual TCV configuration).
 # ip and b0 are LIUQE Ip and rBt / r0, copied from the GEQDSK block (DataWorkflow.add_equilibrium_signals).
+# ip_measured is LX.Ip of the MEQ database (_zero_d_dataset), not DEFUSE I_P,
+# which reads 15 to 21 kA low against LX.Ip on some shots between 60207 and 60433 and between 63179 and 63388.
 ZERO_D_SOURCES = {
-    "ip_measured": "I_P",
     "n_e_line_average": "NEavg",
     "power_radiated": "PradTot",
 }
@@ -276,7 +276,11 @@ class TCVDataWorkflow(DataWorkflow):
     max_radiated_fraction = 1.0
     # Thomson n_e is calibrated to the FIR, so this only catches a broken calibration of either
     density_ratio_bounds = (0.7, 1.3)
-    shot_blacklist = ()
+    # 69972: the Te fit falls to ~0 eV on axis in 9 of its 14 fresh slices while Te at rho 0.5 is ~330 eV.
+    # 79036: the LIUQE fit reads 5.6 percent under the measured current it fits (LX.Ip) at the median,
+    # past 5 percent at every reconstruction,
+    # and every signal of the reconstruction and the Thomson mapping come from that fit.
+    shot_blacklist = (69972, 79036)
 
     # GP fit staging knobs, C-Mod's to start with, each slice normalized to a max of 1
     fit_min_points = 10
@@ -380,7 +384,7 @@ class TCVDataWorkflow(DataWorkflow):
             shot, liuqe, ds_equilibrium, timebase
         )
         ds_thomson = snap_to_grid(ds_thomson_native, timebase)
-        ds_0d = _zero_d_dataset(shot, signals, timebase)
+        ds_0d = _zero_d_dataset(shot, signals, liuqe, timebase)
 
         datasets = [ds_0d, ds_equilibrium_0d, ds_equilibrium, ds_thomson]
         ds = merge_standardized(datasets, ds_equilibrium.attrs, r0)
@@ -532,20 +536,24 @@ def _equilibrium_0d_dataset(
 
 
 def _zero_d_dataset(
-    shot: int, signals: dict[str, DefuseSignal], timebase: np.ndarray
+    shot: int,
+    signals: dict[str, DefuseSignal],
+    liuqe: dict[str, np.ndarray],
+    timebase: np.ndarray,
 ) -> xr.Dataset:
-    """Place the measured DEFUSE 0D signals onto the timebase under standardized names.
+    """Place the measured 0D signals onto the timebase under standardized names.
 
     Every signal is placed causally (signal_on_grid), never interpolated, so no grid time draws on a later sample,
     PradTot held for at least PRAD_TOT_HOLD_FLOOR_S.
     The fringe jumps of NEavg are removed from its raw samples first (remove_fringe_jumps, non-causal).
+    ip_measured is the measured plasma current LIUQE fits (LX.Ip), with its source sign.
     The 0D signals of the reconstruction are in _equilibrium_0d_dataset,
     and ip, b0, and power_ohm come from the LIUQE block (DataWorkflow.add_equilibrium_signals).
-    The measured plasma current keeps its source sign.
 
     Args:
         shot: Shot number being read.
         signals: The DEFUSE 0D signals, every REQUIRED_DEFUSE_SIGNALS among them.
+        liuqe: The reconstructions of the shot, from read_liuqe, for LX_Ip on the clock t.
         timebase: Uniform 1 kHz timebase [s].
 
     Returns:
@@ -564,7 +572,8 @@ def _zero_d_dataset(
         ),
     }
     hold_floors = {ZERO_D_SOURCES["power_radiated"]: PRAD_TOT_HOLD_FLOOR_S}
-    data = {}
+    ip_measured = signal_on_grid(liuqe["t"], liuqe["LX_Ip"], timebase)
+    data = {"ip_measured": ip_measured}
     for store_name, raw_name in ZERO_D_SOURCES.items():
         signal = signals_measured[raw_name]
         hold_floor = hold_floors.get(raw_name, 0.0)

@@ -138,8 +138,8 @@ def test_zero_d_signals_placed_causally_with_heating_summed():
     PradTot bridges a 40 ms skip in its ~17 ms cadence,
     and NEavg is NaN from where the interferometer lost count."""
     timebase = make_uniform_1kHz_timebase(0.5)
-    fast_time = np.arange(0.0, 0.5, 1e-4)
-    ip = DefuseSignal(time=fast_time, values=np.full(fast_time.size, -2e5))
+    liuqe_time = np.arange(0.0, 0.5, 1e-3)
+    liuqe = {"t": liuqe_time, "LX_Ip": np.full(liuqe_time.size, -2e5)}
     prad_time = np.array([0.017, 0.034, 0.051, 0.091, 0.108, 0.125])
     prad = DefuseSignal(time=prad_time, values=np.full(prad_time.size, 1e5))
     density_time, density_true, density_trace = _fir_trace(
@@ -150,14 +150,13 @@ def test_zero_d_signals_placed_causally_with_heating_summed():
     nbi = DefuseSignal(time=beam_time, values=np.full(beam_time.size, 0.5))
     nbi2 = DefuseSignal(time=beam_time, values=np.full(beam_time.size, 0.25))
     signals = {
-        "I_P": ip,
         "PradTot": prad,
         "NEavg": density,
         "NBI": nbi,
         "NBI2": nbi2,
     }
 
-    ds = _zero_d_dataset(70000, signals, timebase)
+    ds = _zero_d_dataset(70000, signals, liuqe, timebase)
 
     mask_beams = (timebase >= 0.1) & (timebase <= 0.299)
     np.testing.assert_allclose(ds["power_nbi"].values[mask_beams], 0.75e6)
