@@ -82,4 +82,4 @@ def run_batch_file(
     worker = load_worker(method)
     batch = batch_io.unpack_fit_batch(input_path)
     outputs = worker.fit_batch(batch, num_workers=num_workers)
-    batch_io.pack_fit_results(output_path, outputs, batch.x_star)
+    batch_io.pack_fit_results(output_path, outputs, batch.x_star, input_path)

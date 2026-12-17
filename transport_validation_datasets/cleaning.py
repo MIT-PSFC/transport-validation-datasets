@@ -68,7 +68,7 @@ MAX_RELATIVE_ERROR = 1.0
 MAX_FIT_RHO_TOR_NORM = 1.1
 
 # Where the two branches of a chord disagree (profiles off flux surfaces, an imprecise reconstruction),
-# each channel's error gets half the local disagreement added, see branch_disagreement_errors.
+# half the local disagreement is added in quadrature to the error of each channel, see branch_disagreement_errors.
 # The disagreement is against the other branch interpolated between channels at most BRANCH_MAX_GAP apart,
 # its median taken over both branches within BRANCH_SMOOTH_HALFWIDTH (at least BRANCH_MIN_CHANNELS).
 BRANCH_MAX_GAP = 0.08
@@ -463,7 +463,7 @@ def low_side_channels(
 def branch_disagreement_errors(
     rho_tor_norm: np.ndarray, y: np.ndarray, err: np.ndarray, low_side: np.ndarray
 ) -> np.ndarray:
-    """Inflate the errors by half the local disagreement between the two branches of a chord.
+    """Add half the local disagreement between the two branches of a chord to the errors in quadrature.
 
     See the BRANCH_* constants for the calibration.
     A channel with fewer than BRANCH_MIN_CHANNELS estimates within BRANCH_SMOOTH_HALFWIDTH keeps its error.

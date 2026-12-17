@@ -251,6 +251,6 @@ def run_worker_cli(
         flush=True,
     )
     outputs = fit_batch_fn(batch, num_workers=num_workers)
-    pack_fit_results(args.output, outputs, batch.x_star)
+    pack_fit_results(args.output, outputs, batch.x_star, args.input)
     _print_repair_tallies(outputs)
     print(f"[fit_worker] wrote results to {args.output}", flush=True)

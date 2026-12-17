@@ -40,7 +40,7 @@ CURRENT_MISMATCH_WARN_FRACTION = 0.05
 
 
 def filter_inputs(ds: xr.Dataset) -> xr.Dataset:
-    """The signals min_filter and max_filter judge, with ip as its magnitude and the derived greenwald_fraction.
+    """Collect the signals min_filter and max_filter judge, with ip as its magnitude and the derived greenwald_fraction.
 
     Args:
         ds: One shot's dataset with standardized names.
@@ -63,7 +63,7 @@ def energy_crash_mask(
     drop_over_peak: float,
     min_drop: float,
 ) -> np.ndarray:
-    """The grid times a stored-energy crash follows within window, and the crash itself down to its lowest point.
+    """Mark the grid times a stored-energy crash follows within window, and the crash itself down to its lowest point.
 
     A crash is energy_mhd falling within window ahead of a grid time
     by at least drop_over_peak of the shot's peak and by at least min_drop.
@@ -123,7 +123,7 @@ def slice_filter_mask(
     failure_margin: float,
     reconstruction_usable: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, int] | None:
-    """The grid times of one shot that pass the per-time checks of the filter spec.
+    """Find the grid times of one shot that pass the per-time checks of the filter spec.
 
     Every check cuts the grid times it fails out as a gap:
     the end of the shot (end_of_shot_index on |ip|, its min_filter threshold, and the last usable reconstruction),
@@ -148,7 +148,8 @@ def slice_filter_mask(
 
     Returns:
         (mask_valid, mask_transient, end_cut_index):
-        the grid times that pass (the failure margins cut), the transients among them,
+        the grid times that pass (the failure margins cut),
+        the transients over the whole shot, for the plots,
         and the index of the first grid time the end-of-shot cut removes.
         None when |ip| never reaches its min_filter threshold at or before the last usable reconstruction.
     """
@@ -216,7 +217,7 @@ def _before_failures(mask_failed: np.ndarray, margin_steps: int) -> np.ndarray:
 
 
 def input_power(ds: xr.Dataset) -> xr.DataArray:
-    """The power put into the plasma, the sum of INPUT_POWERS [W].
+    """Sum the power put into the plasma, INPUT_POWERS [W].
 
     Each is clipped at 0 and a NaN counts as 0, so a missing record reads as no input.
 
@@ -318,7 +319,7 @@ def ohmic_power_sign_reason(ds: xr.Dataset) -> str | None:
 
 
 def energy_sanity_balance(ds: xr.Dataset) -> dict[str, float] | None:
-    """The stored-energy rise and the input energy that energy_sanity_reason compares.
+    """Compute the stored-energy rise and the input energy that energy_sanity_reason compares.
 
     The rise runs from the start level, the median energy_mhd over the first ENERGY_SANITY_START_WINDOW of the kept times,
     to the peak level, its ENERGY_PEAK_PERCENTILE percentile,

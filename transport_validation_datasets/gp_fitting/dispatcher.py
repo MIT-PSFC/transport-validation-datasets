@@ -17,7 +17,11 @@ open one with a plain `ssh <host>` before dispatching.
 Jobs get deterministic names gpfit-{ds_name}-{method}-{batch_id}-a{attempt}
 (batch_id is a hash of the shot list), so a restarted workflow finds in-flight
 jobs instead of resubmitting them, and two methods' runs never adopt each
-other's jobs. Killed jobs (TIMEOUT, PREEMPTED, OOM, ...) are retried up to
+other's jobs.
+Another build of the same ds_name and shots has the same batch ids and remote paths,
+so a result file, local or on the cluster, is taken only when it records the hash of the staged batch
+(batch_io.result_fits_input).
+Killed jobs (TIMEOUT, PREEMPTED, OOM, ...) are retried up to
 max_retries times, and both retries and jobs stuck PENDING past
 pending_timeout_s move to the next partition in the preference list.
 """
@@ -35,6 +39,7 @@ from loguru import logger
 from transport_validation_datasets.gp_fitting import registry
 from transport_validation_datasets.gp_fitting.batch_io import (
     read_batch_shots,
+    result_fits_input,
     staged_batch_paths,
 )
 
@@ -677,7 +682,8 @@ class ClusterFitDispatcher:
 
         Blocks until every batch has either produced results or failed.
         Idempotent: completed outputs (local or already on the cluster) and
-        queued jobs from a previous run are reused rather than redone. Batch
+        queued jobs from a previous run are reused rather than redone,
+        an output only when it was fit from the staged batch. Batch
         failures are transient from the workflow's point of view - they are
         reported here and retried on the next invocation.
 
@@ -702,10 +708,16 @@ class ClusterFitDispatcher:
                 state.failed = True
                 state.fail_reason = "staged input npz missing"
             elif state.output_path.exists():
-                state.done = True
-                logger.info(
-                    f"Batch {batch_id}: output already present locally, skipping job"
-                )
+                if result_fits_input(state.output_path, state.input_path):
+                    state.done = True
+                    logger.info(
+                        f"Batch {batch_id}: output already present locally, skipping job"
+                    )
+                else:
+                    logger.warning(
+                        f"Batch {batch_id}: the local output was fit from another staged batch, deleting it"
+                    )
+                    state.output_path.unlink()
             states.append(state)
 
         self._run_jobs(states)
@@ -853,8 +865,7 @@ class ClusterFitDispatcher:
         # back (e.g. the pull failed transiently), so check the cluster
         # before submitting anything.
         for state in todo:
-            remote_out = f"{self.remote_workdir}/{state.output_path.name}"
-            if self.backend.pull_file(remote_out, self.batches_dir):
+            if self._pulled_output_fits(state):
                 state.done = True
                 logger.info(
                     f"Batch {state.batch_id}: pulled existing results from cluster, skipping job"
@@ -1039,12 +1050,17 @@ class ClusterFitDispatcher:
                 continue
             # Terminal or unknown: the output file is the source of truth
             remote_out = f"{self.remote_workdir}/{state.output_path.name}"
-            if self.backend.pull_file(remote_out, self.batches_dir):
+            output_fits = self._pulled_output_fits(state)
+            if output_fits:
                 state.done = True
                 local_log = self._pull_job_log(state)
                 logger.info(
                     f"Batch {state.batch_id}: job {state.job_id} finished, results pulled back, log in {local_log}"
                 )
+            elif output_fits is False:
+                # The job was adopted from the queue and belongs to another build.
+                # It fit the staged batch it found on the cluster.
+                state.reset_for_resubmit()
             elif slurm_state in _TERMINAL_FAILURE_STATES:
                 local_log = self._pull_job_log(state)
                 self._handle_failure(
@@ -1088,6 +1104,31 @@ class ClusterFitDispatcher:
                     logger.warning(
                         f"Batch {state.batch_id}: job {state.job_id} state {slurm_state}, no output yet"
                     )
+
+    def _pulled_output_fits(self, state: BatchState) -> bool | None:
+        """Pull the result file of a batch from the cluster and check it against the staged batch.
+
+        A result fit from another staged batch is deleted locally and on the cluster.
+
+        Args:
+            state: Batch whose result to pull.
+
+        Returns:
+            True when the pulled result was fit from the staged batch,
+            False when it was fit from another one,
+            and None when the cluster holds no result.
+        """
+        remote_out = f"{self.remote_workdir}/{state.output_path.name}"
+        if not self.backend.pull_file(remote_out, self.batches_dir):
+            return None
+        if result_fits_input(state.output_path, state.input_path):
+            return True
+        logger.warning(
+            f"Batch {state.batch_id}: {remote_out} was fit from another staged batch, deleting it to fit again"
+        )
+        state.output_path.unlink()
+        self.backend.remove_glob(self.remote_workdir, state.output_path.name)
+        return False
 
     def _pull_job_log(self, state: BatchState) -> Path | None:
         """Pull the SLURM log of a batch's current attempt into logs_dir.

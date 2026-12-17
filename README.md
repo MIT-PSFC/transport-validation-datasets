@@ -24,17 +24,26 @@ TCV from LIUQE, whose flux per 2 pi radians is rescaled),
 while the IMAS nodes their `ref` points at hold the total flux in Wb, in COCOS 17.
 
 Every file records where it came from in its root attributes.
-The unprocessed files carry the source package that pulled the shot
-(`source_package`, `source_version`, `source_url`, `source_retrieval_time`)
-and this package as it was at the time
-(`transport_validation_datasets_commit`, `_dirty`, `_branch`, `_url`, `_version`, plus `dependency_versions`).
+The unprocessed files of C-Mod and DIII-D carry the source package that pulled the shot, disruption-py
+(`source_package`, `source_version`, `source_url`, `source_retrieval_time`,
+and `source_commit` when disruption-py was installed from git).
+MAST and TCV are read without one and carry none.
+Every unprocessed file carries this package as it read the source
+(`pull_transport_validation_datasets_commit`, `_dirty`, `_branch`, `_url`, `_version`, plus `pull_dependency_versions`)
+and as it filtered the shot, under the same names without `pull_`.
 The stores merge those over every shot they hold
 (a key the shots disagree on becomes a JSON list of its values),
-and add the build (`build_time`, `build_host`),
-this package's state at build time, and the run configuration as JSON:
+all but `source_retrieval_time`, which differs between shots by nature,
+and `cocos` and `r0`, which the stores carry as per-shot variables.
+They add the build (`build_time`, `build_host`),
+this package as it stacked the store (the same names with `build_` in front),
+the run (`dataset_name`, `fit_method`, `fit_mode`, `sol_extension`, `rho_tor_norm_definition`, `time_definition`),
+and the run configuration as JSON:
 `device_settings` (the `[<device>]` table),
 `filters` (every threshold the unprocessed and stack stages applied, see [Filtering](#filtering)),
 and `fit_settings` (the fit staging knobs).
+The published store carries the attributes of the internal store it is written from,
+plus `stripped_signals`, the signals it leaves out.
 
 # Workflow
 
@@ -65,9 +74,11 @@ the internal store is built, and the published store is written from it one chun
 Both are built beside the old store (`<name>.partial.zarr`) and replace it only once complete.
 A shot that raises while stacking fails the stack and raises an error to be triaged.
 
-The timebase is the unprocessed data's uniform 1 kHz grid.
-It starts at 0 and ends at the last reconstruction of the shot,
+The timebase is a uniform 1 kHz grid.
+The pull reads each shot on it from 0 to the last reconstruction of the shot,
 on TCV the last whose |Ip| passes the ip `min_filter` threshold and on MAST the last above 100 kA (`SHOT_WINDOW_MIN_IP`).
+The unprocessed file and the stores hold only the grid times of the kept segment (step 7 of [Filtering](#filtering)),
+and a windowed shotlist narrows the stores to the grid times inside its windows.
 `time_idx` is the grid dimension, so shots of different lengths pad to a common size,
 and the `time` variable carries the times themselves.
 
@@ -105,14 +116,24 @@ The power signals (power_ohm/radiated/nbi/ic/lh/ec) are clipped at zero since so
 (bolometer baseline drift, channel pickup), and no heating or radiated power is physically negative.
 
 Every stored value is causal, no grid time draws on a later sample, with these exceptions:
-power_ohm and power_radiated are smoothed by a centered 5 ms boxcar applied twice (`smoothed_power`, `POWER_SMOOTHING_WINDOW`),
-and the dW_pol/dt of power_ohm is first averaged over a centered 10 ms boxcar (`POLOIDAL_ENERGY_RATE_WINDOW`).
+power_ohm, and power_radiated on C-Mod and MAST, are smoothed by a centered 5 ms boxcar applied twice (`smoothed_power`, `POWER_SMOOTHING_WINDOW`),
+and the dW_pol/dt of power_ohm is first averaged over a centered 10 ms boxcar (`POLOIDAL_ENERGY_RATE_WINDOW`),
+11 samples on the 1 kHz grid, since a boxcar always spans an odd count.
 DIII-D's `\bolom::prad_tot` instead comes smoothed at the source by a 50 ms boxcar applied twice and is kept as it is,
 and TCV's `PradTot` reads smooth at its ~17 ms cadence, so it is only held causally, for at least 60 ms over skipped samples.
 TCV's n_e_line_average has the FIR fringe jumps removed from its raw samples, which looks across each jump
 and up to 50 ms past it, keeping an isolated rise that decays back (a pellet, 78656) rather than reading it as a jump.
 The EFIT and Thomson slices are snapped to the nearest grid time (`snap_to_grid`), up to 0.5 ms early,
 and a Thomson slice can map through a reconstruction up to `EQ_MATCH_MAX_PERIODS` later than it (see [Filtering](#filtering)).
+Two Thomson screens judge a channel over every slice of the shot and drop it from all of them:
+`cleaning.drop_broken_channels` on C-Mod and `cleaning.persistently_low_channels` on TCV.
+Window-average mode fits one profile pooled over each window and fills the whole window with it
+(see [Shotlists and time windows](#shotlists-and-time-windows)).
+A few constants of a shot are whole-shot medians:
+the reconstruction spacing that sets the Thomson reach and the equilibrium hold (`reconstruction_clock_period`),
+the signs that fix the COCOS of the reconstructions (`cocos_from_signs`),
+and the height of the faulty C-Mod Te channel (`TE_FAULTY_CHANNEL_Z`).
+The shot gates also look at the whole kept segment, but they only decide whether a shot is kept.
 
 Every other 0D signal is placed on the 1 kHz grid without interpolation (`signal_on_grid`).
 One sampled faster than the grid is averaged over each grid step, grid time t taking the mean of (t - 1 ms, t].
@@ -155,7 +176,7 @@ W_pol = (pi / mu0) int |grad psi|^2 / R dR dZ is the poloidal field energy insid
 (`poloidal_field_energy`, LIUQE's own Wp to 0.1 percent over a TCV shot),
 and Ip is the block's `current`, so the sign convention is the reconstruction's own.
 Both derivatives are backward differences between consecutive usable reconstructions, each held like every signal taken from the reconstruction.
-dW_pol/dt is then averaged over a centered 10 ms boxcar on every device (`poloidal_energy_rate_on_grid`),
+dW_pol/dt is then averaged over a centered 10 ms boxcar, 11 samples, on every device (`poloidal_energy_rate_on_grid`),
 since the reconstruction jitter of W_pol, differenced 1 ms apart on DIII-D, is the largest noise of power_ohm,
 and the difference is smoothed like power_radiated.
 No measured loop voltage enters,
@@ -175,7 +196,8 @@ The stores record every threshold in their `filters` attribute,
 and the device classes hold them (`min_filter`, `max_filter`, `transient_filter` and the attributes below).
 
 A reconstruction is usable (`usable_reconstructions`) when its axis and boundary psi are finite and meaningfully different,
-every value of its psirz and qpsi is finite, and its q profile gives a reasonable Phi_N map (`phi_n_map`).
+every value of its psirz is finite, and its q profile gives a reasonable Phi_N map (`phi_n_map`).
+The map takes an infinite q at the LCFS, as a diverted reconstruction gives, but no NaN.
 All three stages that touch the equilibrium use only the usable ones:
 the unprocessed stage holds the reconstruction's 0D signals from them and starts each kept segment where one reaches (step 6 below),
 the fit stage maps the Thomson channels through the nearest one,
@@ -202,7 +224,8 @@ A failed grid time before the end-of-shot cut also cuts the `failure_margin` bef
 5. Transients:
    - grid times where a `transient_filter` signal is above its threshold after a centered boxcar of its own window,
      each entry `(threshold, window)`.
-     Every device reads the stored power_ohm and power_radiated as they are (window 0), since they are smoothed already.
+     Every device reads the stored power_ohm and power_radiated as they are (window 0),
+     since they are smoothed already, or on TCV held from a smooth source.
      The window only selects grid times, no stored value is smoothed by it.
    - grid times a stored-energy crash follows (`energy_crash_filter`, `energy_crash_mask`):
      energy_mhd falls by at least `drop_over_peak` of the shot's peak and by at least `min_drop` within `window` ahead,
@@ -238,7 +261,7 @@ A failed grid time before the end-of-shot cut also cuts the `failure_margin` bef
 
 The standardized source pull of every shot is kept unfiltered in `01_unprocessed/source/`.
 A rerun filters from it without touching the source.
-Each pull is stamped with the code that read it (`pull_*` attributes, `pull_provenance`),
+Each pull is stamped with the code that read it (`pull_*` attributes, `prefixed_build_provenance`),
 which the unprocessed file and the store carry, and the store lists the commits when its shots disagree.
 A rerun does not check them, so delete `01_unprocessed/source/` after a change to a device read.
 A rejection's note in `01_unprocessed/failed_shots/` records the filter settings that made it,
@@ -263,19 +286,26 @@ Before those, each device screens its TS channels in `prepare_fit_input`:
 
 - C-Mod drops the Te of the core channel at z = 0.082 m (`TE_FAULTY_CHANNEL_Z`),
   which reads ~1.6x the low-field-side ECE at the same rho through 2016, and keeps its ne.
-  It drops readings under 0.35x both rho neighbours (`cleaning.relative_dips`)
-  and channels biased against their neighbours all shot (`cleaning.drop_broken_channels`).
+  It drops ne readings whose error exceeds 1e20 m^-3 (`NE_ERROR_MAX`),
+  ne readings past the separatrix above 0.9e20 m^-3 (`SOL_NE_MAX`),
+  readings or errors under 1 eV or 1e17 m^-3 (`READING_MIN`), analysis artifacts,
+  Te under 0.4 keV inside rho_tor_norm 0.4 (`CORE_TE_MIN`),
+  and readings under 0.35x both rho neighbours inside rho_tor_norm 0.97 (`cleaning.relative_dips`).
+  A reading these screens drop takes the other variable of the channel with it (`cleaning.drop_in_both`),
+  since Thomson scattering measures Te and ne from one spectrum.
+  Channels biased against their neighbours all shot are dropped last,
+  in the biased variable only (`cleaning.drop_broken_channels`).
   Errors are floored at 15 percent or 15 eV in Te and 10 percent or 1e18 m^-3 in ne,
   the systematic errors Hughes et al. quote (RSI 72, 1107, 2001).
 - MAST drops readings whose error exceeds their value (`cleaning.drop_huge_error_readings`),
   and the inboard channels past rho_tor_norm 0.8 (`MAX_INBOARD_RHO_TOR_NORM`),
   which read 20-40 percent high in Te there (Te not a flux function, choosing outboard side as more conventional tokamak-like).
   Inside it, where the inboard and outboard branches disagree,
-  both get half the disagreement added to their errors (`cleaning.branch_disagreement_errors`).
+  both get half the disagreement added to their errors in quadrature (`cleaning.branch_disagreement_errors`).
 - TCV drops readings whose error exceeds their value,
   and the channels of each variable that read far under their rho neighbours for most of a shot (`cleaning.persistently_low_channels`).
   Errors are floored at 5 percent or 10 eV in Te and 5 percent or 1e18 m^-3 in ne.
-  Where the branches below and above the axis disagree, both get half the disagreement added to their errors.
+  Where the branches below and above the axis disagree, both get half the disagreement added to their errors in quadrature.
 - DIII-D drops the IDA slices whose Te error at the axis exceeds half of Te there (`MAX_CORE_TE_RELATIVE_ERROR`),
   an unconstrained core fit.
 
@@ -289,8 +319,8 @@ Stack stage (`internal_shot_dataset`), per shot:
    - its Te or ne fit status is not usable (not OK or REPAIRED)
    - Te at rho_tor_norm 1 is above `FLAT_TE_EDGE_RATIO` (0.4) of its peak,
      a flat profile from inboard and outboard Thomson channels that disagree after mapping
-   - the 1 sigma band of Te or ne inside the LCFS is wider than the profile's peak,
-     one channel's huge error carried into the band
+   - the 1 sigma error of Te or ne anywhere inside the LCFS is larger than the peak of the profile,
+     the huge error of one channel carried into the band
 
    The previous slice holds over a dropped one like over any gap.
 3. The shot is dropped when its fitted density disagrees with the interferometer (`fit_rejection_reason`).
@@ -320,7 +350,7 @@ indicating a large change in the Thomson density calibration.
   A Thomson slice inside a bridged gap maps through no reconstruction (it reaches only `EQ_MATCH_MAX_PERIODS`),
   so the profile before it is held there.
 - **power_ohm is the reconstruction's.** Its loop voltage is the boundary flux derivative of the equilibrium, not a flux loop,
-  so it carries the reconstruction's flux noise (dW_pol/dt averaged over 10 ms, the result smoothed over 5 ms).
+  so it carries the flux noise of the reconstruction (dW_pol/dt averaged over 11 ms, the result smoothed over 5 ms).
   Chosen as a reasonable tradeoff for a consistent definition.
 - **MAST summary signals.** The level 2 summary group is the FAIR-MAST 1 kHz resampling of n_e_line_average, power_radiated, and power_nbi,
   whose causality this package does not verify.
@@ -386,6 +416,9 @@ The fit stage plots every shot's fits to a PDF, about a minute per shot.
 The stage directories sit in `data_assembly_dir` itself, so datasets built there under different `--ds_name` share their unprocessed files and fits.
 Each run logs to `logs/<ds_name>/`, and a cluster fit pulls each job's SLURM log back into `logs/<ds_name>/fit_jobs/`.
 A shot's fit file is rewritten when its batch was refit or this package changed (its `fit_stamp`).
+A batch result records the SHA-256 of the staged batch it was fit from.
+A result that does not match the staged batch, left locally or on the cluster by another build of the same `--ds_name` and shots,
+is deleted and the batch is fit again.
 
 # Configuration
 
@@ -456,6 +489,7 @@ pedestal_rho_tor_norm = 1.0
 
 Every device table also takes `profile_max_hold`, the longest a fitted profile is held forward onto the 1 kHz grid in seconds.
 Left out, each profile is held until the next one or the end of the shot.
+In window-average mode each window holds its one profile and `profile_max_hold` has no effect.
 It only acts at the stack stage, so changing it needs a restack, not a refit,
 and the stores record it in their `device_settings` attribute.
 
@@ -483,7 +517,8 @@ The `[cmod]` table also takes `efit_trees`, the EFIT trees a shot is read from, 
 The default is only EFIT21 (1 kHz magnetics-only), so a shot EFIT21 fails on is skipped.
 Adding ANALYSIS after it turns on pulling those shots from the ANALYSIS tree instead (50 Hz magnetics-only).
 Every retrieval reads the EFIT tree at least for its timebase, so a shot takes the first tree that serves all of them.
-A tree fails when it is missing or its reconstruction is missing a node,
+A tree fails when it is missing or its GEQDSK reconstruction is missing a node,
+while a missing aeqdsk node reads NaN with a warning,
 and the unprocessed file records the tree it used as its `efit_tree` attribute.
 A tree slower than the 1 kHz grid (ANALYSIS reconstructs every ~20 ms) has its EFIT 0D signals held like EFIT21's,
 from the last usable reconstruction until the next,
@@ -576,7 +611,7 @@ uv run python -m transport_validation_datasets.cli cmod /path/to/scenarios_avg_d
 
 | Device | Source | Shotlist | Notes |
 | ------ | ------ | -------- | ----- |
-| C-Mod | MDSplus through disruption-py | 2016 campaign from the C-Mod SQL summary table (Ip above 100 kA, pulse above 0.5 s), kept only on days with blessed Thomson data | Needs to run somewhere with MDSplus tree access. A shot needs both the core and the edge Thomson system, the edge samples placed on the core's laser pulses one by one. |
+| C-Mod | MDSplus through disruption-py | 2016 campaign from the C-Mod SQL summary table (Ip above 100 kA, pulse above 0.3 s), kept only on days with blessed Thomson data, less the locked-mode shots and the MP805 (1160503) and MP807 (1160824) runs (`shot_blacklist`) | Needs to run somewhere with MDSplus tree access. A shot needs both the core and the edge Thomson system, the edge samples placed on the core's laser pulses one by one. |
 | MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1678 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
 | DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip for the current check, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc) and the full GEQDSK block of the DISPY EFIT run of the shot (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
 | TCV | DEFUSE exports (`TCVno{shot}.h5`, MATLAB v7.3, h5py): the measured 0D signals and the raw Thomson channels (`SIG/{Te_rho,Ne_rho}/signal/raw`, the vertical chord at R = 0.9 m). The LIUQE reconstructions of the MEQ databases (`TCV{shot}_meqdb.mat`) as the full GEQDSK block (`liuqe_geqdsk_dataset`), the 0D signals of the reconstruction from `LY` (Wk, Vp, and the aminor, rgeom, kappa, deltau, and deltal of the LCFS), and the measured plasma current `LX.Ip` | Every shot with both, 964 from 60001 to 82878 | Runs where the PSFC NFS is mounted. Internal store only. DEFUSE's spline fits are not read |

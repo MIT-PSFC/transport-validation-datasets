@@ -251,6 +251,8 @@ class TCVDataWorkflow(DataWorkflow):
     # The vertical laser chord crosses the axis, the channels below it are one branch and those above the other
     fit_plot_branch_position = "ts_channel_z"
     fit_plot_branch_labels = ("TS below axis", "TS above axis")
+    # The sources are files on disk, so only an OSError (a file system error) is retried, and any other is recorded
+    transient_read_errors = (OSError,)
 
     min_pulse_length = 0.3
     min_filter = {
@@ -264,7 +266,7 @@ class TCVDataWorkflow(DataWorkflow):
         # Bad interferometer data can pass an absolute density cap at low ip
         "greenwald_fraction": 2.0,
     }
-    # P_oh as on DIII-D. In 246 shots only 75026 has a 5 ms P_rad peak above 3 MW (12 MW).
+    # Only obvious spikes. In 246 shots only 75026 has a 5 ms P_rad peak above 3 MW (12 MW).
     transient_filter = {"power_ohm": (2e6, 0.0), "power_radiated": (5e6, 0.0)}
     energy_crash_filter = {"window": 0.01, "drop_over_peak": 0.65, "min_drop": 1e3}
     end_margin = 0.03
@@ -362,9 +364,9 @@ class TCVDataWorkflow(DataWorkflow):
         current = ds_equilibrium_liuqe["current"].values
         ip_min = self.min_filter["ip"]
         with np.errstate(invalid="ignore"):
-            mask_ip_valid = np.abs(current) > ip_min
+            mask_ip_valid = np.abs(current) >= ip_min
         if not mask_ip_valid.any():
-            self.record_failed_shot(shot, f"|LIUQE Ip| never exceeds {ip_min:.0f} A.")
+            self.record_failed_shot(shot, f"|LIUQE Ip| never reaches {ip_min:.0f} A.")
             return None
         reconstruction_times = ds_equilibrium_liuqe["time"].values
         ip_end_time = float(reconstruction_times[mask_ip_valid].max())

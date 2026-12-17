@@ -14,6 +14,7 @@ from loguru import logger
 from transport_validation_datasets import EPISODE_DIM, TIME_COORD, TIME_DIM
 from transport_validation_datasets.cleaning import (
     CORE_COVERAGE_RHO_TOR_NORM,
+    MAX_FIT_RHO_TOR_NORM,
     clean_fit_rows,
     drop_rows_without_core,
     low_side_channels,
@@ -55,6 +56,7 @@ from transport_validation_datasets.gp_fitting.batch_io import (
     pack_fit_batch,
     read_batch_shots,
     read_batch_windows,
+    result_fits_input,
     staged_batch_paths,
     unpack_fit_batch,
     unpack_fit_results,
@@ -66,12 +68,15 @@ from transport_validation_datasets.gp_fitting.dispatcher import (
 )
 from transport_validation_datasets.machine.generic import (
     DATASET_EQUILIBRIUM_SIGNALS,
+    EQ_MATCH_MAX_PERIODS,
     EQUILIBRIUM_BLOCK_0D_SOURCES,
     EQUILIBRIUM_HOLD_FLOOR,
     MAX_HOLD_PERIODS,
     POLOIDAL_ENERGY_RATE_WINDOW,
     POWER_OHM_DESCRIPTION,
     POWER_SMOOTHING_WINDOW,
+    PRIVATE_FLUX_MARGIN,
+    SECANT_PSI_N,
     SOL_EXTENSIONS,
     hold_from_usable_reconstructions,
     hold_onto_grid,
@@ -89,11 +94,13 @@ from transport_validation_datasets.machine.plots import (
     plot_unprocessed_data,
 )
 from transport_validation_datasets.provenance import (
+    BUILD_PREFIX,
+    PULL_PREFIX,
     SOURCE_VOLATILE_KEYS,
     build_provenance,
     build_stamp,
     merge_shot_attrs,
-    pull_provenance,
+    prefixed_build_provenance,
     source_provenance,
     to_json,
 )
@@ -171,6 +178,7 @@ class DeviceSettings:
         profile_max_hold: Longest a fitted profile slice is held forward onto the 1 kHz grid [s].
             None holds each slice until the next one or the end of the shot,
             since fresh_profile already separates a fresh profile from a held one.
+            In window-average mode each window holds its one profile and this has no effect.
         local_fit_workers: Worker processes a local fit spreads each batch's slices over,
             1 fits them serially in this process. Cluster fits use ClusterFitConfig instead.
     """
@@ -303,8 +311,10 @@ class DataWorkflow(ABC):
     def transient_filter(self) -> dict[str, tuple[float, float]]:
         """Thresholds that cut transient events out as gaps, see filter_and_plot.
 
-        Each signal is smoothed by a centered boxcar of its own window before its threshold,
-        a window of 0 reads the signal as stored (power_ohm and power_radiated are smoothed already).
+        Each signal is smoothed by a centered boxcar of its window before its threshold,
+        and a window of 0 reads the signal as stored.
+        power_ohm is stored smoothed, and so is power_radiated on every device but TCV,
+        whose PradTot reads smooth at its ~17 ms cadence and is only held.
 
         Returns:
             {signal: (threshold, window [s])}, e.g. {"power_ohm": (5e6, 0.0)}.
@@ -602,7 +612,8 @@ class DataWorkflow(ABC):
         Returns:
             The min, max and transient filters, the power and dW_pol/dt smoothing windows,
             the energy crash filter and its peak percentile,
-            the failure and end margins, the minimum pulse length, and the thresholds of the whole-shot checks.
+            the failure and end margins, the hold of the reconstruction that sets where a segment may start,
+            the minimum pulse length, and the thresholds of the whole-shot checks.
         """
         return {
             "min_filter": self.min_filter,
@@ -614,6 +625,8 @@ class DataWorkflow(ABC):
             "energy_peak_percentile": ENERGY_PEAK_PERCENTILE,
             "failure_margin": self.failure_margin,
             "end_margin": self.end_margin,
+            "max_hold_periods": MAX_HOLD_PERIODS,
+            "equilibrium_hold_floor": EQUILIBRIUM_HOLD_FLOOR,
             "min_pulse_length": self.min_pulse_length,
             "min_radiated_fraction": self.min_radiated_fraction,
             "max_radiated_fraction": self.max_radiated_fraction,
@@ -622,7 +635,7 @@ class DataWorkflow(ABC):
         }
 
     def filter_rejection_note(self) -> str:
-        """The failure note of a shot the current filters reject.
+        """Build the failure note of a shot the current filters reject.
 
         It carries the filter settings (unprocessed_filter_settings),
         so a later run can tell whether the same filters would judge the shot again.
@@ -808,7 +821,7 @@ class DataWorkflow(ABC):
 
         A shot with a pull in source_data_dir is loaded from it,
         the rest are read from the source and their pulls kept there,
-        stamped with the code that read them (pull_provenance).
+        stamped with the code that read them (prefixed_build_provenance under PULL_PREFIX).
         A shot that is written loses any failure note an earlier run left for it.
 
         Args:
@@ -866,7 +879,7 @@ class DataWorkflow(ABC):
                     continue
                 ds_standardized.attrs = {
                     **source_provenance(ds_standardized.attrs),
-                    **pull_provenance(),
+                    **prefixed_build_provenance(PULL_PREFIX),
                 }
                 atomic_write(source_pull_paths[shot], ds_standardized.to_netcdf)
             else:
@@ -934,7 +947,8 @@ class DataWorkflow(ABC):
         times = ds_input["time"].values
         ds_shot = ds_input.squeeze(EPISODE_DIM, drop=True)
 
-        # 0 to 2: The end of the shot, the 0D checks and the transients, see slice_filter_mask
+        # Steps 3 to 5 of the README Filtering section: the end of the shot, the 0D checks, and the transients,
+        # see slice_filter_mask
         slice_filter = slice_filter_mask(
             ds_shot,
             times,
@@ -960,7 +974,7 @@ class DataWorkflow(ABC):
             logger.debug(f"Shot {shot}: transients at {n_transient} grid times")
         transient_spans = mask_spans(transient_time_mask, times)
 
-        # 3: Start each segment where the store will have an equilibrium, then keep only the best one,
+        # Steps 6 and 7: start each segment where the store will have an equilibrium, then keep only the best one,
         # the most profile samples among those long enough, since a segment without profiles fits no profile.
         # The store only holds the reconstructions that are kept (_hold_equilibrium),
         # so a segment's first grid times have none when the one before it is cut.
@@ -1001,7 +1015,7 @@ class DataWorkflow(ABC):
         ds_stored_signals = ds_input.drop_vars("ip_measured")
         ds_filtered = ds_stored_signals.where(valid_mask, drop=True)
 
-        # 4: Reject the shot when the kept segment is shorter than min_pulse_length
+        # Step 8: reject the shot when the kept segment is shorter than min_pulse_length
         pulse_length = kept_span(kept_mask, times)
         if pulse_length < self.min_pulse_length:
             rejection_reason = (
@@ -1009,7 +1023,7 @@ class DataWorkflow(ABC):
                 f"shorter than min_pulse_length {self.min_pulse_length} s"
             )
         else:
-            # 5: Whole-shot checks on what survived, see shot_rejection_reason
+            # Step 9: whole-shot checks on what survived, see shot_rejection_reason
             rejection_reason = self.shot_rejection_reason(ds_filtered)
 
         if rejection_reason is not None:
@@ -1018,7 +1032,7 @@ class DataWorkflow(ABC):
                 ds_input, shot, end_margin_time, transient_spans, None
             )
             return None
-        # 6: Warn when the measured current and the reconstruction current disagree at the kept reconstructions
+        # Then warn when the measured current and the reconstruction current disagree at the kept reconstructions
         mismatch_note = current_mismatch_note(ds_shot, kept_mask, reconstruction_usable)
         if mismatch_note is not None:
             logger.warning(f"Shot {shot}: {mismatch_note}")
@@ -1082,7 +1096,9 @@ class DataWorkflow(ABC):
         a dead bolometer or more radiated than put in (radiated_fraction_reason, against min_ and max_radiated_fraction),
         a negative ohmic power (ohmic_power_sign_reason),
         then a stored-energy rise the input power cannot explain (energy_sanity_reason).
-        Both clip the powers themselves, so the clipped unprocessed file reaches the same verdict.
+        The radiated fraction and energy checks clip the powers themselves,
+        and clipping cannot make a passing ohmic power negative,
+        so the clipped unprocessed file reaches the same verdict.
 
         Args:
             ds: One shot's dataset on its kept times, with standardized names.
@@ -1532,14 +1548,19 @@ class DataWorkflow(ABC):
             batches: Mapping of batch id to shots, from stage_fit_batches.
         """
         for i, batch_id in enumerate(sorted(batches)):
+            in_path = self._batch_in_path(batch_id)
             out_path = self._batch_out_path(batch_id)
             if out_path.exists():
-                continue
+                if result_fits_input(out_path, in_path):
+                    continue
+                logger.warning(
+                    f"Batch {batch_id}: the result was fit from another staged batch, fitting again"
+                )
+                out_path.unlink()
             logger.info(
                 f"Fitting batch {batch_id} ({batches[batch_id]}) locally "
                 f"({i + 1}/{len(batches)})"
             )
-            in_path = self._batch_in_path(batch_id)
             registry.run_batch_file(
                 self.fit_method,
                 in_path,
@@ -1567,8 +1588,8 @@ class DataWorkflow(ABC):
         Raises:
             ValueError: If batches were fit on different rho_tor_norm grids, the
                 staging directory does not match this run
-                (_check_staged_batches), or a batch's result rows do not
-                align with its staged input.
+                (_check_staged_batches), or a batch's result was not fit from its staged input
+                (result_fits_input) or its rows do not align with it.
         """
         self._check_staged_batches()
         worker = registry.load_worker(self.fit_method)
@@ -1584,6 +1605,10 @@ class DataWorkflow(ABC):
                     f"No {self.fit_method} results for batch {batch_id} yet, skipping its shots"
                 )
                 continue
+            if not result_fits_input(out_path, in_path):
+                raise ValueError(
+                    f"Batch {batch_id}: {out_path} was fit from another staged batch, rerun the fit stage"
+                )
             # Only the two small members are read here, not the profile arrays
             with np.load(out_path) as data:
                 batch_x_star = data["x_star"]
@@ -1870,8 +1895,8 @@ class DataWorkflow(ABC):
     def plot_fit_results(self, max_pages: int | None = None):
         """Plot the GP fits of every fitted shot, one PDF per shot.
 
-        Plots the exact (cleaned, floored) channel data the fit consumed,
-        straight from the staged batch files,
+        Plots the staged (cleaned, floored) channel data, straight from the staged batch files,
+        before the per-slice outlier removal a fit worker may add,
         and in red the readings the device drops from every fit (fit_plot_dropped_readings).
         The fits are drawn over the whole fit grid, past STORED_RHO_TOR_NORM_MAX, so the anchors show.
         Skips shots whose PDF already exists.
@@ -1900,7 +1925,7 @@ class DataWorkflow(ABC):
                 if batch is None:
                     batch = unpack_fit_batch(in_path)
                 si = batch.shot_inputs[shot]
-                window_bounds = (
+                bounds_of_windows = (
                     si.windows[si.window_index]
                     if batch.fit_mode == FIT_MODE_WINDOW_AVERAGE
                     else None
@@ -1920,7 +1945,7 @@ class DataWorkflow(ABC):
                     rho_tor_norm_fit=batch.x_star,
                     channel_groups=_tile_channel_groups(channel_groups, si.x.shape[1]),
                     max_pages=max_pages,
-                    window_bounds=window_bounds,
+                    window_bounds=bounds_of_windows,
                     dropped_readings=dropped_readings,
                 )
                 logger.info(f"Plotted {n_pages} fit pages for shot {shot}")
@@ -1938,7 +1963,7 @@ class DataWorkflow(ABC):
         Profiles (one per Thomson sample) and equilibria (on the reconstruction clock) are held forward onto the grid,
         a profile until the next one (or for at most the device's profile_max_hold),
         the GEQDSK block for at most MAX_HOLD_PERIODS of its clock and at least EQUILIBRIUM_HOLD_FLOOR,
-        with fresh_profile and fresh_equilibrium marking the grid times that carry a sample of their own.
+        with fresh_profile and fresh_equilibrium marking the grid times with a new sample.
         A windowed shotlist keeps only the grid times inside the windows,
         and a window-averaged profile fills its window, fresh_profile marking the window center.
         A shot that raises while stacking fails the stack (build_tensorized_dataset).
@@ -2291,7 +2316,7 @@ class DataWorkflow(ABC):
         The internal dataset is on the unprocessed dataset's 1 kHz timebase.
         The fitted profiles are sampled far more slowly (one per Thomson sample),
         and on some devices the equilibria are too, so both are held forward
-        onto the grid and the fresh flags mark which grid times carry a sample of their own.
+        onto the grid and the fresh flags mark the grid times with a new sample.
         A profile is held until the next one (or for at most the device's profile_max_hold),
         the equilibria as _hold_equilibrium holds them.
 
@@ -2474,18 +2499,20 @@ class DataWorkflow(ABC):
         return ds_stacked
 
     def write_store_provenance(self, zarr_path: Path):
-        """Add the run's provenance to the root attributes of a finished store.
+        """Add the provenance of the run to the root attributes of a finished store.
 
-        Three layers on top of the run attributes internal_shot_dataset set:
-        the shots' own provenance (the source package and version that pulled
-        each unprocessed file, this package's commit when it did), merged over
-        every shot in the store so a key the shots disagree on is recorded as
-        the list of its values.
-        Composed of this build's stamp and this package's state now
-        (build_stamp, build_provenance), and the run configuration (_run_config_attrs).
+        Three layers on top of the run attributes internal_shot_dataset set.
+        First the provenance of the shots, merged over every shot in the store,
+        so a key the shots disagree on is recorded as the list of its values:
+        the source package that pulled each shot (source_*),
+        this package when it read the source (pull_*),
+        and this package when it filtered the shot (the plain keys).
+        Then this build (build_stamp),
+        and this package as it stacks the store (prefixed_build_provenance under BUILD_PREFIX).
+        Last the run configuration (_run_config_attrs).
 
         Args:
-            zarr_path: A store of the unprocessed shots, the internal store or a device's own, complete and consolidated.
+            zarr_path: A store of the unprocessed shots, complete and consolidated.
         """
         with xr.open_zarr(zarr_path, consolidated=True) as ds_store:
             shots = [int(shot) for shot in ds_store[EPISODE_DIM].values]
@@ -2499,19 +2526,20 @@ class DataWorkflow(ABC):
             merge_shot_attrs(per_shot, exclude=(*SOURCE_VOLATILE_KEYS, "cocos", "r0"))
         )
         attrs.update(build_stamp())
-        attrs.update(build_provenance())
+        attrs.update(prefixed_build_provenance(BUILD_PREFIX))
         attrs.update(self._run_config_attrs())
         zarr.open_group(zarr_path, mode="r+").attrs.put(attrs)
         zarr.consolidate_metadata(zarr_path)
 
     def _run_config_attrs(self) -> dict[str, str]:
-        """The choices this run was built with, as JSON attributes.
+        """Collect the choices this run was built with, as JSON attributes.
 
         Returns:
-            device_settings (the settings_cls instance), filters (every
-            threshold the unprocessed and stack stages applied), and fit_settings (the
-            staging knobs the fits were made with,
-            including the full fit grid the store's rho_tor_norm coordinate is cut from).
+            device_settings (the settings_cls instance),
+            filters (every threshold the unprocessed and stack stages applied),
+            and fit_settings (the staging knobs the fits were made with,
+            including the full fit grid the rho_tor_norm coordinate of the store is cut from,
+            and the shared constants of the Thomson mapping and of the core coverage screen).
         """
         unprocessed_filters = self.unprocessed_filter_settings()
         filters = {
@@ -2535,6 +2563,11 @@ class DataWorkflow(ABC):
                     "equilibrium_hold_floor": EQUILIBRIUM_HOLD_FLOOR,
                     "power_smoothing_window": POWER_SMOOTHING_WINDOW,
                     "poloidal_energy_rate_window": POLOIDAL_ENERGY_RATE_WINDOW,
+                    "core_coverage_rho_tor_norm": self.fit_core_coverage_rho_tor_norm,
+                    "max_fit_rho_tor_norm": MAX_FIT_RHO_TOR_NORM,
+                    "eq_match_max_periods": EQ_MATCH_MAX_PERIODS,
+                    "private_flux_margin": PRIVATE_FLUX_MARGIN,
+                    "secant_psi_n": SECANT_PSI_N,
                 }
             ),
         }
@@ -2553,20 +2586,18 @@ class DataWorkflow(ABC):
 
         Args:
             grid: The shot's 1 kHz timebase [s].
-            fresh_profile: Grid times carrying a profile slice of their own,
+            fresh_profile: Grid times with a new profile slice,
                 or the window centers of a window-averaged shot.
-            fresh_equilibrium: Grid times carrying a usable reconstruction of their own (usable_reconstructions).
+            fresh_equilibrium: Grid times with a new usable reconstruction (usable_reconstructions).
             fit_mode: How the profiles were fit, one of the FIT_MODE_* values.
                 Only changes what fresh_profile is described as.
 
         Returns:
             Dataset of the three variables, on (EPISODE_DIM, TIME_DIM).
         """
-        held = (
-            "1 where this grid time carries its own {}, 0 where it holds an earlier one"
-        )
+        held = "1 at the grid times with a new {}, 0 where an earlier one is held"
         equilibrium_description = (
-            "1 where a usable reconstruction (usable_reconstructions) lands, "
+            "1 at the grid times with a new usable reconstruction (usable_reconstructions), "
             "0 where the GEQDSK block holds an earlier one. "
             "The 0D equilibrium signals change only where it is 1, "
             "and hold the last usable reconstruction until the next one"
@@ -2692,8 +2723,8 @@ def _usable_slice_mask(ds_fit: xr.Dataset) -> np.ndarray:
     - flat te: te at the LCFS above FLAT_TE_EDGE_RATIO of its peak.
       MAST slices whose outboard Thomson reads far hotter than the inboard fit this flat,
       most likely an equilibrium that maps the two branches to the wrong flux surfaces.
-    - te band, ne band: the 1 sigma band inside the LCFS wider than the profile's peak,
-      one channel's huge error carried straight into the band.
+    - te band, ne band: the largest 1 sigma error inside the LCFS above the peak of the profile,
+      the huge error of one channel carried straight into the fit.
     The screens are method agnostic and run at the stack stage, so retuning them needs a restack, not a refit.
     Logs how many slices each check rejects.
 
@@ -2894,12 +2925,13 @@ def _hold_equilibrium(
 ) -> tuple[dict[str, xr.DataArray], np.ndarray]:
     """Place a shot's equilibria on its 1 kHz grid.
 
-    The equilibrium is reconstructed on its own clock, which is slower than
+    The equilibrium is reconstructed on a separate clock, which is slower than
     the grid on some devices (MAST reconstructs every 5 ms, C-Mod every millisecond).
-    The grid times a reconstruction landed on are the ones with a finite simagx, the rest hold the last one,
+    The grid times of the usable reconstructions (usable_reconstructions) are fresh,
+    and the rest hold the last usable one,
     for at most MAX_HOLD_PERIODS of the clock (reconstruction_clock_period), or EQUILIBRIUM_HOLD_FLOOR when that is longer,
     so a few missing reconstructions are bridged.
-    An unusable reconstruction (usable_reconstructions) is treated as missing,
+    An unusable reconstruction is treated as missing,
     so the previous one holds over it and it is not fresh.
     A shot with no usable reconstruction gets an all-NaN block.
 
@@ -2910,7 +2942,7 @@ def _hold_equilibrium(
 
     Returns:
         (equilibrium, fresh): the GEQDSK variables on the grid, and the
-        mask of grid times carrying a usable reconstruction of their own.
+        mask of the grid times with a new usable reconstruction.
     """
     names = [name for name in DATASET_EQUILIBRIUM_SIGNALS if name in ds_unprocessed]
     clock_period = reconstruction_clock_period(ds_unprocessed, grid)
@@ -2928,7 +2960,7 @@ def _hold_equilibrium(
         hold_floor=EQUILIBRIUM_HOLD_FLOOR,
     )
     # reconstruction_index counts reconstructions, the dataset is indexed by
-    # grid time, so index the grid times the reconstructions landed on
+    # grid time, so index the grid times of the reconstructions
     ds_held = ds_unprocessed[names].isel(
         {TIME_COORD: reconstructed[np.clip(reconstruction_index, 0, None)]}
     )

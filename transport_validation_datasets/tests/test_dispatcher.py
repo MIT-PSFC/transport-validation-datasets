@@ -5,10 +5,13 @@ that records what the dispatcher asked of it.
 """
 
 import subprocess
+from pathlib import Path
 
+import numpy as np
 import pytest
 
 import transport_validation_datasets.gp_fitting.dispatcher as dispatcher_module
+from transport_validation_datasets.gp_fitting.batch_io import pack_fit_results
 from transport_validation_datasets.gp_fitting.dispatcher import (
     BatchState,
     ClusterFitConfig,
@@ -27,6 +30,9 @@ class FakeBackend:
         self.cancelled: list[int] = []
         self.submitted: list[str] = []
         self.next_job_id = 100
+        # Files in the remote workdir, by name
+        self.remote_files: dict[str, bytes] = {}
+        self.removed: list[str] = []
 
     def queued_jobs(self):
         return self.queued
@@ -48,10 +54,18 @@ class FakeBackend:
         pass
 
     def pull_file(self, remote_path, local_dir):
-        return False
+        name = Path(remote_path).name
+        if name not in self.remote_files:
+            return False
+        (local_dir / name).write_bytes(self.remote_files[name])
+        return True
 
     def ensure_dir(self, path):
         pass
+
+    def remove_glob(self, remote_dir, pattern):
+        self.removed.append(pattern)
+        self.remote_files.pop(pattern, None)
 
 
 def _config() -> ClusterFitConfig:
@@ -116,6 +130,38 @@ def test_unknown_job_is_cancelled_before_resubmission(dispatcher, monkeypatch):
     dispatcher._submit_ready([state])
     assert state.job_id == 101
     assert dispatcher.backend.submitted == [f"{state.job_base_name}-a2"]
+
+
+def test_result_of_other_staged_batch_fit_again(dispatcher, tmp_path):
+    # Another build of the same ds_name and shots left a result under the same name on the cluster
+    state = _state(dispatcher)
+    x_star = np.linspace(0.0, 1.0, 3)
+    other_input = tmp_path / "other_batch.npz"
+    other_input.write_bytes(b"another staged batch")
+    other_result = tmp_path / "other_result.npz"
+    pack_fit_results(other_result, {}, x_star, other_input)
+    dispatcher.backend.remote_files[state.output_path.name] = other_result.read_bytes()
+    state.job_id, state.attempt = 7, 1
+    dispatcher.backend.states[7] = "COMPLETED"
+
+    dispatcher._poll_finished([state])
+
+    assert not state.done
+    assert state.job_id is None
+    assert not state.output_path.exists()
+    assert dispatcher.backend.removed == [state.output_path.name]
+
+    dispatcher._submit_ready([state])
+    result_of_staged = tmp_path / "result.npz"
+    pack_fit_results(result_of_staged, {}, x_star, state.input_path)
+    dispatcher.backend.remote_files[state.output_path.name] = (
+        result_of_staged.read_bytes()
+    )
+    dispatcher.backend.states[state.job_id] = "COMPLETED"
+
+    dispatcher._poll_finished([state])
+
+    assert state.done
 
 
 def test_ssh_outage_does_not_count_as_an_unknown_poll(dispatcher):

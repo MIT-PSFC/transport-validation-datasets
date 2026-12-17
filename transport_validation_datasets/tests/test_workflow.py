@@ -15,6 +15,8 @@ from transport_validation_datasets.machine.generic import (
     MAX_HOLD_PERIODS,
     hold_onto_grid,
     keep_best_segment,
+    kept_span,
+    make_uniform_1kHz_timebase,
 )
 from transport_validation_datasets.workflow import (
     _hold_equilibrium,
@@ -75,6 +77,21 @@ class TestKeepBestSegment:
         kept, _ = keep_best_segment(keep, times, mask_profile, min_length=0.01)
 
         assert np.flatnonzero(kept).tolist() == list(range(10, 30))
+
+    def test_run_of_exactly_min_length_on_float32_grid_long_enough(self):
+        # On the float32 grid 1.301 - 1.001 reads a few 1e-7 s under 0.3,
+        # so unrounded, the 301-sample run would lose to the longer one without profiles
+        times = make_uniform_1kHz_timebase(3.0)
+        keep = np.zeros(times.size, dtype=bool)
+        keep[1001:1302] = True
+        keep[2000:2400] = True
+        mask_profile = np.zeros(times.size, dtype=bool)
+        mask_profile[[1100, 1200]] = True
+
+        kept, _ = keep_best_segment(keep, times, mask_profile, min_length=0.3)
+
+        assert np.flatnonzero(kept).tolist() == list(range(1001, 1302))
+        assert kept_span(kept, times) == 0.3
 
 
 class TestTrimSegmentStarts:

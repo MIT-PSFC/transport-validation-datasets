@@ -1,13 +1,14 @@
 """Provenance attributes: what built a file, and from what.
 
-Two things are recorded. build_provenance is this package as it runs: its
-version, the git commit of the checkout it runs from (with a dirty flag), and
-the versions of the packages the numbers depend on. source_provenance is what
-the source package stamped on a shot when it was pulled, rewritten into
-source_* attributes with the parts that cannot be trusted replaced (see
-SOURCE_ATTR_KEYS). Every value is a string or a JSON string, so the same
-attributes land in netCDF and Zarr alike, and merge_shot_attrs combines the
-attributes of many shots into one set that says where they disagree.
+Two things are recorded.
+build_provenance is this package as it runs:
+its version, the git commit of the checkout it runs from (with a dirty flag),
+and the versions of the packages the numbers depend on.
+prefixed_build_provenance puts it under PULL_PREFIX or BUILD_PREFIX for the stages around the filter stage.
+source_provenance is what the source package stamped on a shot when it was pulled,
+rewritten into source_* attributes with the parts that cannot be trusted replaced (see SOURCE_ATTR_KEYS).
+Every value is a string or a JSON string, so the same attributes are written to netCDF and Zarr alike,
+and merge_shot_attrs combines the attributes of many shots into one set that says where they disagree.
 """
 
 import dataclasses
@@ -43,8 +44,10 @@ DEPENDENCIES = ("disruption-py", "mkgp")
 # exist. user and host are dropped.
 SOURCE_ATTR_KEYS = ("package", "version", "commit", "source", "time", "user", "host")
 
-# Prefix of the build_provenance a source pull is stamped with (pull_provenance)
+# Prefixes of build_provenance (prefixed_build_provenance):
+# a source pull is stamped with the code that read it, and a store with the code that stacked it
 PULL_PREFIX = "pull_"
+BUILD_PREFIX = "build_"
 
 # Per-shot source attributes that differ between shots by nature and stay
 # out of the stacked store.
@@ -186,18 +189,24 @@ def build_provenance() -> dict[str, str]:
     return attrs
 
 
-def pull_provenance() -> dict[str, str]:
-    """build_provenance under PULL_PREFIX, stamped on a source pull when it is read.
+def prefixed_build_provenance(prefix: str) -> dict[str, str]:
+    """Return build_provenance with a prefix in front of every key.
 
     A kept pull is filtered again by later code,
-    so the unprocessed file and the store carry both stamps:
-    the pull_* keys name the code that read the shot, the plain keys the code that filtered it.
+    and the filtered shots are stacked by later code still,
+    so each stage stamps its keys under another prefix.
+    The unprocessed file carries the code that read the shot (PULL_PREFIX)
+    and the code that filtered it (the plain keys).
+    A store adds the code that stacked it (BUILD_PREFIX).
+
+    Args:
+        prefix: PULL_PREFIX or BUILD_PREFIX.
 
     Returns:
-        Every build_provenance key with PULL_PREFIX in front.
+        Every build_provenance key with prefix in front.
     """
     attrs = build_provenance()
-    return {f"{PULL_PREFIX}{key}": value for key, value in attrs.items()}
+    return {f"{prefix}{key}": value for key, value in attrs.items()}
 
 
 def build_stamp() -> dict[str, str]:

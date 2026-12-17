@@ -86,6 +86,8 @@ class TestMakeUnprocessedDataFiles:
         ]
         shotlist = shotlist_missing + shotlist_present
         workflow = cmod_workflow(test_dir, shotlist=shotlist)
+        # Run 1160503 is blacklisted, its shots are kept here for their known read failures
+        workflow.shot_blacklist = ()
 
         workflow.make_unprocessed_data_files()
 
@@ -156,6 +158,8 @@ class TestPrepareFitInput:
         # while its sound ne stays in the fit, not taken along by cleaning.drop_in_both.
         shot = 1160503008
         workflow = cmod_workflow(tmp_path, shotlist=[shot])
+        # Run 1160503 is blacklisted, this shot is kept here for its faulty Te channel
+        workflow.shot_blacklist = ()
         workflow.make_unprocessed_data_files()
 
         with xr.open_dataset(workflow.unprocessed_data_dir / f"{shot}.nc") as ds:
@@ -354,10 +358,9 @@ class TestFinalAssembly:
     def test_basic(self, tmp_path, method: str):
         # Basic check that the final assembly can be performed on GP fit results
         test_dir = tmp_path / method
-        max_num_shots = 6
-        workflow = cmod_workflow(
-            test_dir, max_num_shots=max_num_shots, fit_method=method
-        )
+        # The first shots of the default list, 1160527001 and 1160527002, fail the density gate of the stack
+        shotlist = [1160527003, 1160527004, 1160527005, 1160527006]
+        workflow = cmod_workflow(test_dir, shotlist=shotlist, fit_method=method)
 
         workflow.make_unprocessed_data_files()
         for shot in workflow.unprocessed_shots():

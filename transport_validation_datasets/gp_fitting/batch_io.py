@@ -10,6 +10,7 @@ A slice that was skipped or culled is an all-NaN row, never a dropped one.
 Ships to the cluster with the worker, must adhere to import rules in gp_fitting/__init__.py.
 """
 
+import hashlib
 import json
 import os
 import uuid
@@ -21,6 +22,9 @@ import numpy as np
 
 FIT_VARIABLES = ("te", "ne")
 
+# Key of the result npz member holding the SHA-256 of the staged batch the result was fit from
+_INPUT_HASH_KEY = "input_sha256"
+
 # How the staged rows were built. Workers do not care.
 # Carried in the batch file so a resumed run never mixes them (see workflow.stage_fit_batches).
 FIT_MODE_SAMPLE = "sample"  # one row per Thomson sample
@@ -31,8 +35,9 @@ FIT_MODE_WINDOW_AVERAGE = "window_average"  # one row per time window, samples p
 STATUS_OK = 0  # clean fit
 STATUS_REPAIRED = 1  # refit after a pin release or channel drop
 STATUS_CULLED = 2  # still nonphysical after the repairs, arrays are NaN
-STATUS_SKIPPED = 3  # fewer than min_points valid channels
-STATUS_FAILED = 4  # the GP fit raised or returned nothing
+STATUS_SKIPPED = 3  # fewer than min_points valid channels as staged
+# The GP fit raised or returned nothing, or the outlier removal of the worker left fewer than min_points channels
+STATUS_FAILED = 4
 
 STATUS_NAMES = {
     STATUS_OK: "ok",
@@ -448,7 +453,10 @@ def batch_settings(path: Path | str) -> dict[str, str]:
 
 
 def pack_fit_results(
-    path: Path | str, outputs: dict[int, ShotFitOutput], x_star: np.ndarray
+    path: Path | str,
+    outputs: dict[int, ShotFitOutput],
+    x_star: np.ndarray,
+    input_path: Path | str,
 ):
     """Write fitted profiles to a single npz file (atomically).
 
@@ -456,10 +464,14 @@ def pack_fit_results(
         path: Destination npz path.
         outputs: Per-shot fit outputs, keyed by shot number.
         x_star: (n_x,) rho_tor_norm grid the profiles were fit on.
+        input_path: Staged batch npz the outputs were fit from.
+            Its SHA-256 is recorded for result_fits_input.
     """
+    input_sha256 = _file_sha256(input_path)
     arrays = {
         "shots": np.array(sorted(outputs), dtype=np.int64),
         "x_star": np.asarray(x_star, dtype=np.float64),
+        _INPUT_HASH_KEY: np.array(input_sha256),
     }
     for shot, so in outputs.items():
         arrays[f"{shot}:time"] = np.asarray(so.time, dtype=np.float32)
@@ -500,6 +512,42 @@ def unpack_fit_results(path: Path | str) -> dict[int, ShotFitOutput]:
                 )
             outputs[shot] = ShotFitOutput(**kwargs)
         return outputs
+
+
+def result_fits_input(result_path: Path | str, input_path: Path | str) -> bool:
+    """Check that a result npz was fit from the staged batch npz as it is now.
+
+    Builds of one ds_name and shot list share batch ids, file names, and the remote directory,
+    so a result left by another build can sit where this build expects its result.
+    A result that records no input hash does not fit.
+
+    Args:
+        result_path: Batch result npz.
+        input_path: Staged batch npz.
+
+    Returns:
+        True when the result records the SHA-256 of the staged batch.
+    """
+    with np.load(result_path) as data:
+        if _INPUT_HASH_KEY not in data.files:
+            return False
+        input_sha256_recorded = str(data[_INPUT_HASH_KEY])
+    input_sha256_staged = _file_sha256(input_path)
+    return input_sha256_recorded == input_sha256_staged
+
+
+def _file_sha256(path: Path | str) -> str:
+    """Hash a file with SHA-256.
+
+    Args:
+        path: File to hash.
+
+    Returns:
+        The hex digest.
+    """
+    with open(path, "rb") as f:
+        digest = hashlib.file_digest(f, "sha256")
+    return digest.hexdigest()
 
 
 def atomic_write(path: Path | str, write: Callable[[Path], object]):

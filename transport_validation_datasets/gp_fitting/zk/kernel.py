@@ -84,11 +84,11 @@ def pinned_hyperparams(hyps: np.ndarray, kbounds: np.ndarray) -> bool:
     search ran out of room rather than converging, so run_gp retries from a
     different restart.
 
-    The length-scale ceilings are excluded, because a retry typically re-lands on them.
+    The ceilings of l1, l2, and lw are excluded, because a retry typically ends up on them again.
     They are regularization (see bounds_for), and most fits rest on them.
 
     The margin (PINNED_MARGIN_LOG10_FRACTION) is measured in log10 space, matching how restarts are drawn.
-    var and lw span 2-3 decades, so a fraction of the raw range is huge in log
+    var spans about 3 decades, so a fraction of the raw range is huge in log
     terms and would flag converged interior optima as pinned.
 
     Args:

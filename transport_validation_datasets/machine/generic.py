@@ -211,6 +211,7 @@ def standardize_signal_attrs(ds: xr.Dataset) -> xr.Dataset:
 POWER_SMOOTHING_WINDOW = 5e-3
 # Width of the centered boxcar dW_pol/dt is averaged over before it enters power_ohm [s], the same on every device.
 # Differenced between reconstructions 1 ms apart, the reconstruction jitter of W_pol is the largest noise of P_oh (DIII-D).
+# A centered boxcar spans an odd sample count (centered_boxcar_mean), so 10 ms averages over 11 samples, 11 ms.
 POLOIDAL_ENERGY_RATE_WINDOW = 10e-3
 
 # Step of the uniform timebase every device is placed on [s], see make_uniform_1kHz_timebase.
@@ -343,7 +344,7 @@ def make_geqdsk_dataset(
     """
     rleft = r_grid[0]
     rdim = r_grid[-1] - r_grid[0]
-    zmid = z_grid[len(z_grid) // 2]
+    zmid = 0.5 * (z_grid[0] + z_grid[-1])
     zdim = z_grid[-1] - z_grid[0]
 
     ds_geqdsk = xr.Dataset(
@@ -782,6 +783,22 @@ def injected_power_on_grid(
     return power_on_grid
 
 
+def _boxcar_samples(window: float, dt: float) -> int:
+    """Count the samples of a centered boxcar, an odd count so it stays centered on the present sample.
+
+    Args:
+        window: Width of the boxcar [s].
+        dt: The sample spacing [s].
+
+    Returns:
+        window / dt rounded, one more when that is even.
+    """
+    n_samples = max(1, round(window / dt))
+    if n_samples % 2 == 0:
+        n_samples += 1
+    return n_samples
+
+
 def centered_boxcar_mean(values: np.ndarray, window: float, dt: float) -> np.ndarray:
     """Smooth a uniformly sampled signal with a boxcar centered on each sample, along the last axis.
 
@@ -796,9 +813,7 @@ def centered_boxcar_mean(values: np.ndarray, window: float, dt: float) -> np.nda
     Returns:
         (..., n) the smoothed signal, NaN only where the whole window is.
     """
-    n_samples = max(1, round(window / dt))
-    if n_samples % 2 == 0:
-        n_samples += 1
+    n_samples = _boxcar_samples(window, dt)
     signal = xr.DataArray(values)
     last_dim = signal.dims[-1]
     smoothed = signal.rolling({last_dim: n_samples}, center=True, min_periods=1).mean()
@@ -939,13 +954,22 @@ def poloidal_energy_rate_on_grid(
     return rate_averaged
 
 
+# Spans of the dW_pol/dt and power boxcars [ms], each a whole odd number of timebase steps
+_POLOIDAL_ENERGY_RATE_SAMPLES = _boxcar_samples(
+    POLOIDAL_ENERGY_RATE_WINDOW, UNIFORM_TIMEBASE_DT
+)
+_POLOIDAL_ENERGY_RATE_SPAN_MS = (
+    _POLOIDAL_ENERGY_RATE_SAMPLES * UNIFORM_TIMEBASE_DT * 1e3
+)
+_POWER_SMOOTHING_SAMPLES = _boxcar_samples(POWER_SMOOTHING_WINDOW, UNIFORM_TIMEBASE_DT)
+_POWER_SMOOTHING_SPAN_MS = _POWER_SMOOTHING_SAMPLES * UNIFORM_TIMEBASE_DT * 1e3
 POWER_OHM_DESCRIPTION = (
     "Ohmic heating power Ip V_loop - dW_pol/dt from the equilibrium reconstruction alone (ohmic_power_on_grid): "
     "V_loop = sigma_Bp 2 pi dpsi_boundary/dt at the LCFS, W_pol the poloidal field energy inside the boundary "
     "integrated from psirz, Ip the reconstructed current, backward differences between consecutive usable reconstructions, "
     "held from the last usable reconstruction until the next, "
-    f"dW_pol/dt averaged over a centered {1e3 * POLOIDAL_ENERGY_RATE_WINDOW:.0f} ms boxcar, "
-    f"then smoothed by a centered {1e3 * POWER_SMOOTHING_WINDOW:.0f} ms boxcar applied twice (non-causal), clipped at 0"
+    f"dW_pol/dt averaged over a centered {_POLOIDAL_ENERGY_RATE_SPAN_MS:.0f} ms boxcar, "
+    f"then smoothed by a centered {_POWER_SMOOTHING_SPAN_MS:.0f} ms boxcar applied twice (non-causal), clipped at 0"
 )
 
 
@@ -1054,7 +1078,7 @@ def energy_mhd_from_normalized_beta(beta_tor_norm, volume, minor_radius, b0, ip)
 
 
 def greenwald_density(ip, minor_radius):
-    """The Greenwald density n_GW = Ip / (pi a^2), in 1e20 m^-3, MA and m.
+    """Compute the Greenwald density n_GW = Ip / (pi a^2), with n_GW in 1e20 m^-3 for Ip in MA and a in m.
 
     Args:
         ip: Plasma current [A], either sign.
@@ -1152,6 +1176,7 @@ def keep_best_segment(
     then the longest, so without profile samples this keeps the longest run.
     A run is measured from its first to its last sample, the same way kept_span measures the one left,
     so a run of n samples on the 1 kHz grid is n - 1 milliseconds long.
+    Like kept_span it is rounded to whole steps of the uniform timebase (TIMEBASE_DECIMALS).
     The earliest of equally ranked runs is kept.
 
     Args:
@@ -1168,7 +1193,10 @@ def keep_best_segment(
     starts, ends = kept_segments(keep)
     if starts.size == 0:
         return keep_best, []
-    run_lengths = times[ends - 1] - times[starts]
+    times_run_end = times[ends - 1].astype(np.float64)
+    times_run_start = times[starts].astype(np.float64)
+    run_spans = times_run_end - times_run_start
+    run_lengths = np.round(run_spans, TIMEBASE_DECIMALS)
     if mask_profile is None:
         mask_profile = np.zeros(keep.size, dtype=bool)
     profile_samples_so_far = np.concatenate(([0], np.cumsum(mask_profile)))
@@ -1213,6 +1241,10 @@ def profile_sample_mask(ds: xr.Dataset) -> np.ndarray:
 def kept_span(keep: np.ndarray, times: np.ndarray) -> float:
     """Time from the first to the last kept sample, for the min_pulse_length gate.
 
+    The float32 grid puts a span up to a few 1e-7 s off its whole milliseconds,
+    which would decide a segment exactly min_pulse_length long either way,
+    so the span is rounded to whole steps of the uniform timebase (TIMEBASE_DECIMALS).
+
     Args:
         keep: Mask over times, True where the sample survived the filters.
         times: The shot's timebase [s].
@@ -1224,7 +1256,10 @@ def kept_span(keep: np.ndarray, times: np.ndarray) -> float:
     kept_times = times[keep]
     if kept_times.size < 2:
         return 0.0
-    return float(kept_times[-1] - kept_times[0])
+    time_first = float(kept_times[0])
+    time_last = float(kept_times[-1])
+    span = time_last - time_first
+    return round(span, TIMEBASE_DECIMALS)
 
 
 def absent_heating_powers(template, names: tuple[str, ...]) -> dict:
@@ -1263,7 +1298,8 @@ def usable_reconstructions(ds: xr.Dataset) -> np.ndarray:
     """Mark the times that carry a reconstruction the Thomson mapping and the stores can use.
 
     A reconstruction is usable when its axis and boundary psi are finite and meaningfully different,
-    its whole psirz and qpsi are finite, and its q profile gives a Phi_N map (phi_n_map).
+    its whole psirz is finite, and its q profile gives a Phi_N map (phi_n_map).
+    The map takes an infinite q at the LCFS, as a diverted reconstruction gives, but no NaN.
 
     Args:
         ds: One shot's dataset with the GEQDSK block on its time axis.

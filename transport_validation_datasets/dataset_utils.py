@@ -103,43 +103,6 @@ def build_tensorized_dataset(
     return xr.open_zarr(zarr_path, consolidated=True)
 
 
-def trim_trailing_nan_slices(ds: xr.Dataset, dim: str) -> xr.Dataset:
-    """Drop the trailing slices along dim that are NaN in every variable.
-
-    Removes the slack left when episodes were padded up to an upper bound.
-
-    Args:
-        ds: Dataset to trim.
-        dim: Dimension to trim along.
-
-    Returns:
-        The trimmed dataset, unchanged if there was nothing to drop.
-    """
-    slice_has_data = None
-    for var in ds.data_vars:
-        if dim not in ds[var].dims:
-            continue
-        other_dims = [d for d in ds[var].dims if d != dim]
-        var_has_data = ds[var].notnull().any(other_dims)
-        slice_has_data = (
-            var_has_data if slice_has_data is None else (slice_has_data | var_has_data)
-        )
-    if slice_has_data is None:
-        return ds
-
-    mask_slice_has_data = slice_has_data.compute().values
-    idx_slices_with_data = np.flatnonzero(mask_slice_has_data)
-    if idx_slices_with_data.size == 0:
-        return ds
-    n_kept = int(idx_slices_with_data[-1]) + 1
-    if n_kept < ds.sizes[dim]:
-        logger.info(
-            f"Trimming {ds.sizes[dim] - n_kept} trailing all-NaN slices along {dim}"
-        )
-        ds = ds.isel({dim: slice(0, n_kept)})
-    return ds
-
-
 def add_to_zarr_store(
     ds: xr.Dataset,
     zarr_path: Path | str,

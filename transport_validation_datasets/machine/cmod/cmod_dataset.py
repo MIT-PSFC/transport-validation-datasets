@@ -92,6 +92,91 @@ SIGNAL_ATTRS = {
 # Major radius EFIT quotes bcentr at, rcentr of the GEQDSK block (RZERO), r0 of the store [m]
 R0 = 0.66
 
+# Locked-mode calibration shots for HIREX, confirmed by a HIREX or session leader logbook entry,
+# and 1160923025, a locked-mode attempt that locked early.
+# The calibration shots 1160503007 and 1160503008 are in EXCLUDED_RUN_SHOTS.
+LOCKED_MODE_SHOTS = (
+    1160609014,
+    1160630030,
+    1160708025,
+    1160714011,
+    1160718026,
+    1160804016,
+    1160805016,
+    1160819021,
+    1160823020,
+    1160826008,
+    1160831024,
+    1160901021,
+    1160902003,
+    1160914013,
+    1160920013,
+    1160921001,
+    1160923006,
+    1160923025,
+    1160923026,
+    1160928007,
+    1160928022,
+    1160930009,
+)
+# Every shotlist shot of two runs that are not standard plasmas:
+# MP805 (1160503), which fires LBO CaF2 cold pulses throughout,
+# and MP807 (1160824), runaway electrons at 2.7 T and low density.
+EXCLUDED_RUN_SHOTS = (
+    1160503001,
+    1160503002,
+    1160503003,
+    1160503004,
+    1160503006,
+    1160503007,
+    1160503008,
+    1160503009,
+    1160503010,
+    1160503011,
+    1160503012,
+    1160503013,
+    1160503014,
+    1160503015,
+    1160503016,
+    1160503017,
+    1160503019,
+    1160503020,
+    1160503021,
+    1160503023,
+    1160503025,
+    1160503026,
+    1160503027,
+    1160503028,
+    1160503029,
+    1160503030,
+    1160503031,
+    1160824002,
+    1160824003,
+    1160824004,
+    1160824005,
+    1160824006,
+    1160824007,
+    1160824008,
+    1160824009,
+    1160824010,
+    1160824011,
+    1160824012,
+    1160824013,
+    1160824014,
+    1160824015,
+    1160824016,
+    1160824018,
+    1160824019,
+    1160824020,
+    1160824021,
+    1160824023,
+    1160824024,
+    1160824025,
+    1160824026,
+    1160824027,
+    1160824028,
+)
+
 # C-Mod channel screens in the fit units, Te [keV] and ne [1e20 m^-3], see prepare_fit_input
 NE_ERROR_MAX = 1.0
 SOL_NE_MAX = 0.9
@@ -134,6 +219,10 @@ class CModDataWorkflow(DataWorkflow):
 
     settings_cls = CModSettings
     signal_attrs = SIGNAL_ATTRS
+    # disruption-py logs a failed MDSplus retrieval and returns no data, which is recorded as a failed shot.
+    # Of the errors that reach the read, only an OSError (a lost connection or a file system error) is retried,
+    # and any other is recorded.
+    transient_read_errors = (OSError,)
 
     min_pulse_length = 0.3
     min_filter = {
@@ -146,7 +235,7 @@ class CModDataWorkflow(DataWorkflow):
     max_filter = {
         "greenwald_fraction": 2.0,
     }
-    # Only obvious spikes: in the 2026-10 pulls, smoothed over 5 ms, P_oh peaks at 4.7 MW over the kept data,
+    # Only obvious spikes: smoothed over 5 ms, P_oh peaks at 4.7 MW over the kept data of the campaign,
     # and P_rad at 7.8 MW but for 1160930042 (8.8 MW).
     transient_filter = {
         "power_ohm": (6e6, 0.0),
@@ -158,7 +247,7 @@ class CModDataWorkflow(DataWorkflow):
     # Keeps the thermal and current quench out of the kept data
     end_margin = 0.05
     failure_margin = 0.05
-    shot_blacklist = ()
+    shot_blacklist = (*LOCKED_MODE_SHOTS, *EXCLUDED_RUN_SHOTS)
     # Shots radiate a median 25 percent of their heating power.
     # The lowest live bolometer record, 1160928005, sits at 1.9 percent.
     # The two shots with no record at all are caught by the all-finite check of slice_filter_mask.
