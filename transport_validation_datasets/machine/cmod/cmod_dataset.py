@@ -257,6 +257,9 @@ class CModDataWorkflow(DataWorkflow):
     # Thomson n_e against the interferometer. Large disagreement indicates TS miscalibration.
     # 1160527001 and 1160527002 are 0.69, the next lowest shot is 0.76, the highest at 1.16
     density_ratio_bounds = (0.72, 1.3)
+    # Ensure there is some minimum amount of profile data to fit per shot
+    min_fresh_profiles = 10
+    min_fresh_profile_rate = 20.0
 
     # GP fit staging knobs
     # Minimum valid (rho_tor_norm, value) pairs required per timestep to run the GP fit,

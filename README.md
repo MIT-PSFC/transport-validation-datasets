@@ -323,16 +323,22 @@ Stack stage (`internal_shot_dataset`), per shot:
      the huge error of one channel carried into the band
 
    The previous slice holds over a dropped one like over any gap.
-3. The shot is dropped when its fitted density disagrees with the interferometer (`fit_rejection_reason`).
+3. In a build without time windows, the shot is dropped when it has too few usable slices (`_fresh_profile_rejection_reason`).
+   Each usable slice is one fresh profile of the store.
+   Every device needs at least 10 (`min_fresh_profiles`).
+   C-Mod, MAST, and TCV also need 20 per second of the kept segment (`min_fresh_profile_rate`),
+   so one profile is not held over a long stretch of the shot.
+   DIII-D has no rate floor, its IDA profiles come at a median 22 per second.
+4. The shot is dropped when its fitted density disagrees with the interferometer (`fit_rejection_reason`).
    The shot median over its slices of mean(n_e over rho_tor_norm 0-1) / `n_e_line_average`
    must sit inside the device's `density_ratio_bounds`.
    A shot with no slice to compare is dropped too.
    The ratio is a proxy for the chord integral, and the bounds absorb its offset on each device.
-4. The usable reconstructions are held onto the grid, as above.
+5. The usable reconstructions are held onto the grid, as above.
 
 Fit slices outside the unprocessed file's time span were fit before a filter change cut them and are dropped,
 so a filter change restacks on the old fits.
-`export_to_imas` runs checks 1-3 too (`_usable_shot_fit`), so the IMAS export holds the same shots as the stores.
+`export_to_imas` runs checks 1-4 too (`_usable_shot_fit`), so the IMAS export holds the same shots as the stores.
 
 MAST starts at shot 23809 (`first_shot`).
 Before it the Thomson density reads ~0.87x the interferometer, against 0.98-1.00 after,
@@ -612,6 +618,6 @@ uv run python -m transport_validation_datasets.cli cmod /path/to/scenarios_avg_d
 | Device | Source | Shotlist | Notes |
 | ------ | ------ | -------- | ----- |
 | C-Mod | MDSplus through disruption-py | 2016 campaign from the C-Mod SQL summary table (Ip above 100 kA, pulse above 0.3 s), kept only on days with blessed Thomson data, less the locked-mode shots and the MP805 (1160503) and MP807 (1160824) runs (`shot_blacklist`) | Needs to run somewhere with MDSplus tree access. A shot needs both the core and the edge Thomson system, the edge samples placed on the core's laser pulses one by one. |
-| MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1678 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
+| MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1714 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
 | DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip for the current check, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc) and the full GEQDSK block of the DISPY EFIT run of the shot (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
 | TCV | DEFUSE exports (`TCVno{shot}.h5`, MATLAB v7.3, h5py): the measured 0D signals and the raw Thomson channels (`SIG/{Te_rho,Ne_rho}/signal/raw`, the vertical chord at R = 0.9 m). The LIUQE reconstructions of the MEQ databases (`TCV{shot}_meqdb.mat`) as the full GEQDSK block (`liuqe_geqdsk_dataset`), the 0D signals of the reconstruction from `LY` (Wk, Vp, and the aminor, rgeom, kappa, deltau, and deltal of the LCFS), and the measured plasma current `LX.Ip` | Every shot with both, 964 from 60001 to 82878 | Runs where the PSFC NFS is mounted. Internal store only. DEFUSE's spline fits are not read |

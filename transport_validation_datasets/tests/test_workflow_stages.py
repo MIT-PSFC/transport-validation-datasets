@@ -855,6 +855,33 @@ class TestStackInternalDataset:
 
         assert store[EPISODE_DIM].values.tolist() == [1]
 
+    def test_too_few_fresh_profiles_drops_shot(self, tmp_path):
+        workflow = make_workflow(tmp_path)
+        # Shot 1 keeps all 15 samples, shot 2 loses the one at 0.07 s
+        workflow.broken_samples = {2: 3}
+        workflow.make_unprocessed_data_files()
+        workflow.run_gp_fitting()
+
+        workflow.min_fresh_profiles = 15
+        store = xr.open_zarr(workflow.stack_internal_dataset(), consolidated=True)
+
+        assert store[EPISODE_DIM].values.tolist() == [1]
+
+    def test_fresh_profile_rate_under_floor_drops_shot(self, tmp_path):
+        workflow = make_workflow(tmp_path)
+        workflow.broken_samples = {2: 3}
+        workflow.make_unprocessed_data_files()
+        workflow.run_gp_fitting()
+        with xr.open_dataset(workflow.unprocessed_data_dir / "2.nc") as ds:
+            grid_times = ds[TIME_COORD].values
+        segment_length = grid_times.max() - grid_times.min()
+
+        # Both shots run on the same grid, so this sits between their 14 and 15 profiles per segment
+        workflow.min_fresh_profile_rate = 14.5 / segment_length
+        store = xr.open_zarr(workflow.stack_internal_dataset(), consolidated=True)
+
+        assert store[EPISODE_DIM].values.tolist() == [1]
+
     def test_publish_strips_raw_channels(self, tmp_path):
         workflow = make_workflow(tmp_path)
         run_all(workflow)

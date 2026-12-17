@@ -367,6 +367,9 @@ class TestFinalAssembly:
             _trim_to_three_ts_slices(workflow.unprocessed_data_dir / f"{shot}.nc")
 
         workflow.run_gp_fitting(max_pages=20)
+        # Three slices per shot fall under the C-Mod floors on fresh profiles
+        workflow.min_fresh_profiles = 0
+        workflow.min_fresh_profile_rate = 0.0
         workflow.stack_internal_dataset()
 
         # Check that the internal dataset was created and covers the shots

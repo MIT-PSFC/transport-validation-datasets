@@ -237,6 +237,9 @@ class D3DDataWorkflow(DataWorkflow):
     # More radiated than put in, the same physical ceiling as the other devices (not checked on DIII-D data)
     max_radiated_fraction = 1.0
     density_ratio_bounds = (0.7, 1.3)
+    # IDA profiles are slow, so there is no rate floor,
+    # but we still want to ensure there's some minimum amount of profile data to fit per shot
+    min_fresh_profiles = 10
     # 203549, 203551, 203554: failed shots of run 20250529 (density limit with HFS pellets).
     # The beams did not fire ("No beams" in the logbook), so they are ohmic, pellet-perturbed, and 203554 disrupts.
     shot_blacklist = (203549, 203551, 203554)

@@ -376,6 +376,13 @@ class DataWorkflow(ABC):
     # None to disable this check.
     density_ratio_bounds: tuple[float, float] | None = None
 
+    # Fewest usable fitted profiles a shot needs, 0 for none.
+    # Each one is a fresh profile of the store, between them the last one is held.
+    # This and min_fresh_profile_rate only apply to a build without time windows.
+    min_fresh_profiles = 0
+    # Fewest usable fitted profiles per second of the kept segment a shot needs, 0 for none.
+    min_fresh_profile_rate = 0.0
+
     # Threads used to stage source data.
     # Only above 1 for sources that tolerate concurrent reads
     # MAST reads public S3 and does, disruption-py's MDSplus connections do not.
@@ -2274,6 +2281,8 @@ class DataWorkflow(ABC):
         The checks, in order:
         shot_rejection_reason on the unprocessed file,
         at least one slice left inside the unprocessed grid span (_usable_slice_mask),
+        in a build without time windows, enough of them in all and per second of the kept segment
+        (_fresh_profile_rejection_reason),
         and fit_rejection_reason on the slices left.
         Fit slices outside the grid span were fit before a filter change cut them, and are dropped,
         so a filter change restacks on the old fits.
@@ -2301,14 +2310,54 @@ class DataWorkflow(ABC):
                 )
             keep = in_grid_span & _usable_slice_mask(ds_fit)
             ds_fit = ds_fit.isel({TIME_DIM: np.flatnonzero(keep)})
-            if keep.any():
-                rejection_reason = self.fit_rejection_reason(ds_fit, ds_unprocessed)
-            else:
+            n_usable = int(keep.sum())
+            if n_usable == 0:
                 rejection_reason = f"no usable {self.fit_method} fits"
+            elif ds_fit.attrs["fit_mode"] == FIT_MODE_SAMPLE:
+                # A windowed build keeps the times its windows pick,
+                # and a window-averaged fit has one profile per window
+                rejection_reason = self._fresh_profile_rejection_reason(
+                    n_usable, grid_times
+                )
+            if rejection_reason is None:
+                rejection_reason = self.fit_rejection_reason(ds_fit, ds_unprocessed)
         if rejection_reason is not None:
             logger.warning(f"Shot {shot}: {rejection_reason}, leaving it out")
             return None
         return ds_fit
+
+    def _fresh_profile_rejection_reason(
+        self, n_usable: int, grid_times: np.ndarray
+    ) -> str | None:
+        """Check that a shot has enough usable fitted profiles, in all and per second of its kept segment.
+
+        Each usable slice becomes one fresh profile of the store, and the last one is held until the next.
+        With too few of them one profile stands in for a long stretch of the shot.
+        The kept segment is the span of the unprocessed grid.
+
+        Args:
+            n_usable: Usable fitted slices inside the kept segment
+            grid_times: Unprocessed grid of the shot [s]
+
+        Returns:
+            Why the shot is rejected, or None if it passes
+        """
+        if n_usable < self.min_fresh_profiles:
+            return (
+                f"{n_usable} usable fitted profiles, "
+                f"under min_fresh_profiles {self.min_fresh_profiles}"
+            )
+        segment_start = np.nanmin(grid_times)
+        segment_end = np.nanmax(grid_times)
+        segment_length = float(segment_end - segment_start)
+        # Compared as a product, so a zero-length segment never divides
+        if n_usable < self.min_fresh_profile_rate * segment_length:
+            profile_rate = n_usable / segment_length
+            return (
+                f"{profile_rate:.1f} usable fitted profiles per second of its {segment_length:.3f} s segment, "
+                f"under min_fresh_profile_rate {self.min_fresh_profile_rate}"
+            )
+        return None
 
     def internal_shot_dataset(self, shot: int) -> xr.Dataset | None:
         """Build one shot's contribution to the internal dataset.
@@ -2547,6 +2596,8 @@ class DataWorkflow(ABC):
             "shot_blacklist": list(self.shot_blacklist),
             "first_shot": self.first_shot,
             "density_ratio_bounds": self.density_ratio_bounds,
+            "min_fresh_profiles": self.min_fresh_profiles,
+            "min_fresh_profile_rate": self.min_fresh_profile_rate,
             "flat_te_edge_ratio": FLAT_TE_EDGE_RATIO,
         }
         return {

@@ -278,6 +278,9 @@ class TCVDataWorkflow(DataWorkflow):
     max_radiated_fraction = 1.0
     # Thomson n_e is calibrated to the FIR, so this only catches a broken calibration of either
     density_ratio_bounds = (0.7, 1.3)
+    # Ensure there is some minimum amount of profile data to fit per shot
+    min_fresh_profiles = 10
+    min_fresh_profile_rate = 20.0
     # 69972: the Te fit falls to ~0 eV on axis in 9 of its 14 fresh slices while Te at rho 0.5 is ~330 eV.
     # 79036: the LIUQE fit reads 5.6 percent under the measured current it fits (LX.Ip) at the median,
     # past 5 percent at every reconstruction,

@@ -314,6 +314,9 @@ class MASTDataWorkflow(DataWorkflow):
     first_shot = 23809
     # From 23809 on, 23990 sits at 0.13 and the next lowest shot at 0.75, the highest at 1.10
     density_ratio_bounds = (0.7, 1.3)
+    # Ensure there is some minimum amount of profile data to fit per shot
+    min_fresh_profiles = 10
+    min_fresh_profile_rate = 20.0
     # Shots the filters reject outright, skipped here to save the processing.
     # 29430: broken bolometer, the raw radiated power spans -2.2 to +40.5 MW while the input power stays below 5 MW.
     # 27430 and 28049: P_rad flat at 1.80 and 1.72 MW (min = median) over the whole shot, a stuck bolometer
