@@ -9,6 +9,7 @@ so every stage runs in well under a second and the fitted profiles are predictab
 """
 
 import json
+import os
 from collections.abc import Callable
 
 import numpy as np
@@ -693,6 +694,28 @@ class TestRunGpFitting:
         workflow.run_gp_fitting()
 
         assert [p.stat().st_mtime_ns for p in outputs + fits] == before
+
+    def test_fits_staged_before_unprocessed_rewrite_refused(self, tmp_path):
+        workflow = make_workflow(tmp_path)
+        workflow.make_unprocessed_data_files()
+        workflow.run_gp_fitting()
+        # The staged batches and fit files predate a rewrite of the unprocessed file of shot 1
+        unprocessed_mtime = (workflow.unprocessed_data_dir / "1.nc").stat().st_mtime
+        mtime_before = unprocessed_mtime - 10.0
+        staged_paths = [
+            *workflow.fit_batches_dir.glob("*.npz"),
+            *workflow.fit_shots_dir.glob("*.nc"),
+        ]
+        for path in staged_paths:
+            os.utime(path, (mtime_before, mtime_before))
+
+        with pytest.raises(ValueError, match="before its unprocessed data file"):
+            workflow.run_gp_fitting()
+        with pytest.raises(ValueError, match="before its unprocessed data file"):
+            workflow.stack_internal_dataset()
+        workflow.clean_fit_state()
+        workflow.run_gp_fitting()
+        workflow.stack_internal_dataset()
 
     def test_clean_fit_state_removes_batches_and_results(self, tmp_path):
         workflow = make_workflow(tmp_path)

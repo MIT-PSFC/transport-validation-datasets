@@ -27,20 +27,22 @@ from transport_validation_datasets.gp_fitting.batch_io import (
 )
 from transport_validation_datasets.gp_fitting.worker_base import run_worker_cli
 
-# The method's own name for its GP fit, in the description of every fitted profile
+# Name of the method for its GP fit, in the description of every fitted profile
 FIT_DESCRIPTION = "IDA"
-# The gradient error is not a fit uncertainty, so its description says what it is ({desc} is the profile)
-GRADIENT_ERROR_DESCRIPTION = (
-    "Stand-in uncertainty of the d/drho_tor_norm gradient of the IDA {desc} profile, "
-    "10 percent of |gradient| with a floor, since IDA gives no point covariance"
-)
-
 
 # Stand-in gradient error, fraction of |gradient| and the floor per variable [keV and 1e20 m^-3 per unit rho_tor_norm].
 # The C-Mod GP fits give grad_err / |grad| of 0.15 (Te) and 0.10 (ne) at mid radius,
 # near-axis medians of 0.36 keV and 0.065e20 and edge tenth percentiles of 0.10 keV and 0.11e20.
 GRADIENT_ERROR_FRACTION = 0.10
 GRADIENT_ERROR_FLOOR = {"te": 0.1, "ne": 0.05}
+
+# The gradient error is not a fit uncertainty, so its description says what it is ({desc} is the profile)
+GRADIENT_ERROR_DESCRIPTION = (
+    "Stand-in uncertainty of the d/drho_tor_norm gradient of the IDA {desc} profile, "
+    f"{GRADIENT_ERROR_FRACTION * 100:g} percent of |gradient| with a floor of "
+    f"{GRADIENT_ERROR_FLOOR['te']:g} keV (Te) or {GRADIENT_ERROR_FLOOR['ne']:g}e20 m^-3 (ne) per unit rho_tor_norm, "
+    "since IDA gives no point covariance"
+)
 
 
 def stand_in_gradient_error(gradient: np.ndarray, floor: float) -> np.ndarray:

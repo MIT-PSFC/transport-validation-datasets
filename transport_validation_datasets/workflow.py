@@ -690,13 +690,58 @@ class DataWorkflow(ABC):
     def fit_already_failed(self, shot: int) -> bool:
         """Check whether a shot was recorded as unfittable on a previous run.
 
+        A record written before the last write of the unprocessed data file judged other rows,
+        so it is ignored (_older_than_unprocessed).
+
         Args:
             shot: Shot number to check.
 
         Returns:
-            True if a fit-failure record exists for the shot, False otherwise.
+            True if a fit-failure record exists for the shot and is not older than its unprocessed data file.
         """
-        return (self.failed_fits_dir / f"{shot}.txt").exists()
+        note_path = self.failed_fits_dir / f"{shot}.txt"
+        if not note_path.exists():
+            return False
+        return not self._older_than_unprocessed(shot, note_path)
+
+    def _older_than_unprocessed(self, shot: int, path: Path) -> bool:
+        """Check whether a file built from the unprocessed data file of a shot predates the last write of that file.
+
+        A repull, or a filter change followed by a rerun of the unprocessed stage,
+        rewrites the file and can move the kept segment,
+        so fit rows staged from the earlier file would miss the profiles of the new segment.
+
+        Args:
+            shot: Shot number.
+            path: The file built from the unprocessed data file.
+
+        Returns:
+            True if path is older than the unprocessed data file, False when it is not or that file is gone.
+        """
+        unprocessed_path = self.unprocessed_data_dir / f"{shot}.nc"
+        if not unprocessed_path.exists():
+            return False
+        path_mtime = path.stat().st_mtime
+        unprocessed_mtime = unprocessed_path.stat().st_mtime
+        return path_mtime < unprocessed_mtime
+
+    def _check_built_after_unprocessed(self, shot: int, path: Path, where: str):
+        """Refuse something built from the unprocessed data file of a shot before its last write.
+
+        Args:
+            shot: Shot number.
+            path: The file built from the unprocessed data file.
+            where: What is being checked, for the message.
+
+        Raises:
+            ValueError: If path is older than the unprocessed data file (_older_than_unprocessed).
+        """
+        if self._older_than_unprocessed(shot, path):
+            raise ValueError(
+                f"Shot {shot} in {where} was built before its unprocessed data file was last written. "
+                "Rerun with --clean_fit_state to restage everything, "
+                "or build the dataset in another data_assembly_dir."
+            )
 
     @abstractmethod
     def get_shotlist_from_source(self) -> list[int]:
@@ -931,8 +976,10 @@ class DataWorkflow(ABC):
         What survives is one contiguous segment.
         Each segment is started where a kept usable reconstruction reaches,
         and only one segment is kept (keep_best_segment):
-        the one with the most profile samples among those at least min_pulse_length long.
-        The shot is rejected when ip never reaches its min_filter threshold at or before the last usable reconstruction,
+        the one with the most profile samples, less those a device screen drops before the fit (prefit_dropped_samples),
+        among those at least min_pulse_length long.
+        The shot is rejected when it has no usable reconstruction,
+        when ip never reaches its min_filter threshold at or before the last usable reconstruction,
         when that segment is shorter than min_pulse_length,
         or when shot_rejection_reason finds a broken record in it.
         An accepted shot whose measured current disagrees with ip at the kept reconstructions is logged (current_mismatch_note).
@@ -968,10 +1015,11 @@ class DataWorkflow(ABC):
             reconstruction_usable,
         )
         if slice_filter is None:
-            logger.warning(
-                f"Shot {shot} rejected: |ip| never reaches {self.min_filter['ip']:g} A "
-                "at or before the last usable reconstruction"
-            )
+            if reconstruction_usable.any():
+                rejection_reason = f"|ip| never reaches {self.min_filter['ip']:g} A at or before the last usable reconstruction"
+            else:
+                rejection_reason = "no usable reconstruction"
+            logger.warning(f"Shot {shot} rejected: {rejection_reason}")
             self._plot_unprocessed(ds_input, shot, None, None, None)
             return None
         filtered_mask, transient_time_mask, end_cut_index = slice_filter
@@ -982,10 +1030,14 @@ class DataWorkflow(ABC):
         transient_spans = mask_spans(transient_time_mask, times)
 
         # Steps 6 and 7: start each segment where the store will have an equilibrium, then keep only the best one,
-        # the most profile samples among those long enough, since a segment without profiles fits no profile.
+        # the most profile samples the fit can use (prefit_dropped_samples) among those long enough,
+        # since a segment without profiles fits no profile.
         # The store only holds the reconstructions that are kept (_hold_equilibrium),
         # so a segment's first grid times have none when the one before it is cut.
         mask_profile = profile_sample_mask(ds_shot)
+        mask_prefit_dropped = self.prefit_dropped_samples(ds_shot)
+        if mask_prefit_dropped is not None:
+            mask_profile &= ~mask_prefit_dropped
         clock_period = reconstruction_clock_period(ds_input, times)
         kept_mask, dropped_lengths, n_trimmed = _trim_and_keep_best(
             filtered_mask,
@@ -1201,6 +1253,20 @@ class DataWorkflow(ABC):
                 f"fitted n_e averages {ratio_median:.2f}x n_e_line_average, "
                 f"outside {ratio_low}-{ratio_high}"
             )
+        return None
+
+    def prefit_dropped_samples(self, ds_shot: xr.Dataset) -> np.ndarray | None:
+        """Mark the grid times whose profile sample a device screen of prepare_fit_input drops whole.
+
+        The best segment is chosen on the samples left (keep_best_segment),
+        so it counts the samples the fresh profile floor of the stack stage can count.
+
+        Args:
+            ds_shot: One shot's dataset, shot dim squeezed out.
+
+        Returns:
+            (n_t,) True at the dropped samples, or None when the device screens none before the fit.
+        """
         return None
 
     @abstractmethod
@@ -1465,15 +1531,18 @@ class DataWorkflow(ABC):
         Every batch input in fit_batches_dir is checked,
         because write_fit_results and the stack stage sweep them all:
         every fit setting must be this run's (_check_batch),
+        every shot must have been staged after the last write of its unprocessed data file,
         and in a windowed run every shot must have the same windows it was staged with.
-        An edited shotlist stops here, before any fit runs or any result is written.
-        A batch built with another setting or other windows,
+        An edited shotlist or a rewritten unprocessed file stops here, before any fit runs or any result is written.
+        A batch built with another setting, from an earlier unprocessed file, or with other windows,
         or holding a shot the shotlist no longer lists raises ValueError
-        (_check_batch, _check_windows_match).
+        (_check_batch, _check_built_after_unprocessed, _check_windows_match).
         """
         for in_path in staged_batch_paths(self.fit_batches_dir):
             batch_id = in_path.stem.removeprefix("batch_")
             self._check_batch(in_path, batch_id)
+            for shot in read_batch_shots(in_path):
+                self._check_built_after_unprocessed(shot, in_path, f"batch {batch_id}")
             if self.shot_windows is None:
                 continue
             for shot, staged in read_batch_windows(in_path).items():
@@ -2208,8 +2277,9 @@ class DataWorkflow(ABC):
         Reads only the headers of the files (and the time coordinate of a windowed shot),
         so this stays cheap no matter how many shots the dataset has.
         Also the place every fit file is checked against this run, up front, before any shot is stacked:
-        its fit mode and SOL extension must be this run's and, in a windowed run,
-        its windows the shotlist's, else ValueError (_check_run_setting, _check_windows_match).
+        its fit mode and SOL extension must be this run's, it must postdate the last write of the unprocessed data file,
+        and in a windowed run its windows must be the shotlist's,
+        else ValueError (_check_run_setting, _check_built_after_unprocessed, _check_windows_match).
 
         Args:
             shots: Shots that will go into the internal dataset.
@@ -2220,9 +2290,11 @@ class DataWorkflow(ABC):
         sizes: dict[str, int] = {}
         seen: dict[str, set[int]] = {}
         for shot in shots:
+            fit_path = self.fit_shots_dir / f"{shot}.nc"
+            self._check_built_after_unprocessed(shot, fit_path, "its fit results")
             # The fit results only set the profile dimensions, their slices are
             # placed on the unprocessed timebase rather than kept as one
-            with xr.open_dataset(self.fit_shots_dir / f"{shot}.nc") as ds_fit:
+            with xr.open_dataset(fit_path) as ds_fit:
                 self._check_run_setting(
                     "fit mode",
                     ds_fit.attrs["fit_mode"],

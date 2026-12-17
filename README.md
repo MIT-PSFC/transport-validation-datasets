@@ -112,6 +112,8 @@ The fit files, the stores, and the IMAS export keep profiles out to rho_tor_norm
 
 The heating powers are the launched powers (IMAS `power_launched_*`), not the absorbed ones.
 A heating system the device does not have is zero at every grid time (`absent_heating_powers`), so the devices share one schema.
+DIII-D stores its helicon power (476 MHz fast wave, the net launched rf `twapwr`) as power_lh,
+since the schema has no helicon channel and DIII-D has no lower hybrid.
 The power signals (power_ohm/radiated/nbi/ic/lh/ec) are clipped at zero since source records often dip negative
 (bolometer baseline drift, channel pickup), and no heating or radiated power is physically negative.
 
@@ -123,8 +125,12 @@ DIII-D's `\bolom::prad_tot` instead comes smoothed at the source by a 50 ms boxc
 and TCV's `PradTot` reads smooth at its ~17 ms cadence, so it is only held causally, for at least 60 ms over skipped samples.
 TCV's n_e_line_average has the FIR fringe jumps removed from its raw samples, which looks across each jump
 and up to 50 ms past it, keeping an isolated rise that decays back (a pellet, 78656) rather than reading it as a jump.
-The EFIT and Thomson slices are snapped to the nearest grid time (`snap_to_grid`), up to 0.5 ms early,
-and a Thomson slice can map through a reconstruction up to `EQ_MATCH_MAX_PERIODS` later than it (see [Filtering](#filtering)).
+The EFIT, Thomson, and DIII-D IDA slices are snapped to the nearest grid time (`snap_to_grid`), up to 0.5 ms early,
+and a Thomson or IDA slice can map through a reconstruction up to `EQ_MATCH_MAX_PERIODS` later than it (see [Filtering](#filtering)).
+Each DIII-D IDA profile is a fit over a window centered on its slice time and is kept at that time,
+so it uses data up to `max_ida_lookahead` (30 ms) after it.
+The read drops the slices whose window ends later than that (`ida_dataset`),
+and takes a file without window variables to meet the limit, since IDA-lite fits a 20 ms window by default.
 Two Thomson screens judge a channel over every slice of the shot and drop it from all of them:
 `cleaning.drop_broken_channels` on C-Mod and `cleaning.persistently_low_channels` on TCV.
 Window-average mode fits one profile pooled over each window and fills the whole window with it
@@ -134,6 +140,10 @@ the reconstruction spacing that sets the Thomson reach and the equilibrium hold 
 the signs that fix the COCOS of the reconstructions (`cocos_from_signs`),
 and the height of the faulty C-Mod Te channel (`TE_FAULTY_CHANNEL_Z`).
 The shot gates also look at the whole kept segment, but they only decide whether a shot is kept.
+The choice of the stored grid times also looks ahead, though no stored value is computed from a later sample:
+the `end_margin` and the `failure_margin` cut the grid times before a later end or failed time,
+the stored-energy crash filter looks its `window` ahead against the 99th percentile of energy_mhd before the end cut,
+and the kept segment is the best of all the segments of the shot (`keep_best_segment`).
 
 Every other 0D signal is placed on the 1 kHz grid without interpolation (`signal_on_grid`).
 One sampled faster than the grid is averaged over each grid step, grid time t taking the mean of (t - 1 ms, t].
@@ -246,6 +256,8 @@ A failed grid time before the end-of-shot cut also cuts the `failure_margin` bef
 7. Only one segment is kept, shaded green in the accepted-shot plots (`keep_best_segment`):
    the one with the most profile samples, Thomson samples or DIII-D IDA slices (`profile_sample_mask`),
    among those at least `min_pulse_length` long, then the longest.
+   DIII-D leaves out the IDA slices its fit input drops whole (`prefit_dropped_samples`),
+   so the count holds only slices the fit can use.
    A segment without profiles fits no profile, and the stack stage drops a shot without fits,
    so after a crash the longer side would otherwise win even where the profiles stop before the crash.
    Only the kept segment's reconstructions reach the store,
@@ -275,6 +287,7 @@ the Thomson screens in `cleaning.py` run on every sample before fitting,
 and the fit method's own checks give each slice a fit status.
 Each device raises its error bars to its `error_floors` (`cleaning.floor_errors`), recorded in the fit settings:
 on C-Mod 15 percent and 15 eV for Te and 10 percent and 1e18 m^-3 for ne, on TCV 5 percent and 10 eV and 1e18 m^-3, none on MAST.
+DIII-D has none either, its IDA errors are used as they are.
 MAST and TCV drop the channels past rho_tor_norm 1.1 (`MAX_FIT_RHO_TOR_NORM`), C-Mod screens its far SOL with `SOL_NE_MAX` instead.
 A channel below psi_N 1 more than 5 mm outside its reconstruction's boundary contour sits in a private flux region,
 under an X-point, so it is left unmapped (TCV's vertical chord reaches below the lower X-point, where such channels read a few eV).
@@ -306,8 +319,9 @@ Before those, each device screens its TS channels in `prepare_fit_input`:
   and the channels of each variable that read far under their rho neighbours for most of a shot (`cleaning.persistently_low_channels`).
   Errors are floored at 5 percent or 10 eV in Te and 5 percent or 1e18 m^-3 in ne.
   Where the branches below and above the axis disagree, both get half the disagreement added to their errors in quadrature.
-- DIII-D drops the IDA slices whose Te error at the axis exceeds half of Te there (`MAX_CORE_TE_RELATIVE_ERROR`),
-  an unconstrained core fit.
+- DIII-D drops the IDA points whose value or error is not finite and positive
+  and the IDA slices left without a usable Te or ne point (`_screened_ida_rows`).
+  A point with a large error is kept.
 
 The fit plots color the C-Mod core and edge arrays, the MAST inboard and outboard branches
 and the TCV branches below and above the axis, and mark the dropped C-Mod Te in red.
@@ -328,7 +342,8 @@ Stack stage (`internal_shot_dataset`), per shot:
    Every device needs at least 10 (`min_fresh_profiles`).
    C-Mod, MAST, and TCV also need 20 per second of the kept segment (`min_fresh_profile_rate`),
    so one profile is not held over a long stretch of the shot.
-   DIII-D has no rate floor, its IDA profiles come at a median 22 per second.
+   DIII-D has no rate floor, its IDA profiles come at a median 22 per second of stored span
+   over the 201 shots of the DIII-D store built from the HBP shotlist.
 4. The shot is dropped when its fitted density disagrees with the interferometer (`fit_rejection_reason`).
    The shot median over its slices of mean(n_e over rho_tor_norm 0-1) / `n_e_line_average`
    must sit inside the device's `density_ratio_bounds`.
@@ -483,6 +498,9 @@ te_grad_anchors = [[0.0, 0.0, 0.0], [1.3, 0.0, 0.1], [1.4, 0.0, 0.1], [1.5, 0.0,
 The anchors are staged into the fit batches,
 so changing them needs `--clean_fit_state` or another `data_assembly_dir`.
 The fit stage refuses batches staged under any other fit setting, the device's fit bounds and fit grid included.
+The fit and stack stages also refuse batches and fit files older than the unprocessed file of their shot,
+which a repull or a rerun of the unprocessed stage after a filter change rewrites (`_check_built_after_unprocessed`).
+The check reads file times, so a build directory copied elsewhere must keep them (`cp -p`, `rsync -a`).
 
 Every device table also takes `pedestal_rho_tor_norm`, the pedestal location every fit uses, 1.0 by default.
 zk places its kernel's length-scale transition there, and akho centers its mtanh there.
@@ -619,5 +637,5 @@ uv run python -m transport_validation_datasets.cli cmod /path/to/scenarios_avg_d
 | ------ | ------ | -------- | ----- |
 | C-Mod | MDSplus through disruption-py | 2016 campaign from the C-Mod SQL summary table (Ip above 100 kA, pulse above 0.3 s), kept only on days with blessed Thomson data, less the locked-mode shots and the MP805 (1160503) and MP807 (1160824) runs (`shot_blacklist`) | Needs to run somewhere with MDSplus tree access. A shot needs both the core and the edge Thomson system, the edge samples placed on the core's laser pulses one by one. |
 | MAST | Level 1 Zarr store at https://s3.echo.stfc.ac.uk/mast/level1/shots (efm for the equilibrium, ayc for the Thomson profiles), plus the summary group of the level 2 store at https://s3.echo.stfc.ac.uk/mast/level2/shots | 1714 shots from the M7-M9 campaigns, shipped with the package and built by `machine/mast/shotlist.py` | Public, anonymous, read in a thread pool (`--prepare_workers`) |
-| DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip for the current check, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc) and the full GEQDSK block of the DISPY EFIT run of the shot (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
+| DIII-D | MDSplus through disruption-py: the 0D signals (PTDATA ip for the current check, the DISPY EFIT a-file scalars, `\bolom::prad_tot`, pinj, echpwrc, the helicon twapwr) and the full GEQDSK block of the DISPY EFIT run of the shot (the 1 kHz disruption-efit, `code_rundb` runtag DISPY). Te and ne from IDA files, already GP fit on IDA's psi_N points | Every shot an IDA database of `[d3d]` serves (`find_ida_shots`) | Runs on omega. Internal store only. The `ida` fit method is the only one that serves DIII-D, and no other device takes it |
 | TCV | DEFUSE exports (`TCVno{shot}.h5`, MATLAB v7.3, h5py): the measured 0D signals and the raw Thomson channels (`SIG/{Te_rho,Ne_rho}/signal/raw`, the vertical chord at R = 0.9 m). The LIUQE reconstructions of the MEQ databases (`TCV{shot}_meqdb.mat`) as the full GEQDSK block (`liuqe_geqdsk_dataset`), the 0D signals of the reconstruction from `LY` (Wk, Vp, and the aminor, rgeom, kappa, deltau, and deltal of the LCFS), and the measured plasma current `LX.Ip` | Every shot with both, 964 from 60001 to 82878 | Runs where the PSFC NFS is mounted. Internal store only. DEFUSE's spline fits are not read |

@@ -1,18 +1,19 @@
-from functools import partialmethod
+from collections.abc import Callable
+from functools import partialmethod, wraps
 
 import numpy as np
 import xarray as xr
+from disruption_py.config import config
 from disruption_py.core.physics_method.params import PhysicsMethodParams
-from disruption_py.inout.mds import mdsExceptions
+from disruption_py.core.retrieval_manager import RetrievalManager
+from disruption_py.inout.mds import ProcessMDSConnection, mdsExceptions
 from disruption_py.machine.tokamak import Tokamak, resolve_tokamak_from_environment
 from disruption_py.settings import (
-    LogSettings,
     RetrievalSettings,
     TimeSetting,
     TimeSettingParams,
 )
-from disruption_py.settings.output_setting import DatasetOutputSetting
-from disruption_py.workflow import get_database, get_shots_data
+from disruption_py.workflow import get_database
 from loguru import logger
 
 from transport_validation_datasets.machine.generic import (
@@ -28,13 +29,27 @@ VERBOSE_LEVEL_NO = 15
 # The SQL tables summary may read, so no other text reaches its query
 SUMMARY_TABLES = ("summary",)
 
+# Errors of a read that finds no such record: an empty node, a missing node, or no tree file for the shot
+ABSENT_RECORD_ERRORS = (
+    mdsExceptions.TreeNODATA,
+    mdsExceptions.TreeNNF,
+    mdsExceptions.TreeFOPENR,
+)
+# Errors of a lost or broken link to a data server, which a later run may not meet.
+# disruption-py reconnects after an MDSplusERROR, mdsthin raises an OSError for a dropped socket.
+LOST_CONNECTION_ERRORS = (OSError, mdsExceptions.MDSplusERROR)
+
+# (hook name, error) pairs raised inside the hooks of a retrieval (keep_retrieval_errors), per shot
+_retrieval_errors: dict[int, list[tuple[str, Exception]]] = {}
+
 
 def _register_verbose_level():
     """Add loguru's custom VERBOSE level and bind logger.verbose().
 
-    disruption_py does this inside LogSettings.setup_logging(), which
-    passive_log_settings() deliberately skips. Its own modules still call
-    logger.verbose(), so the level and the bound method have to exist anyway.
+    disruption_py does this inside LogSettings.setup_logging(),
+    which retrieve_shot never calls, since its logger.remove() would drop
+    the log file sink of the workflow (logs/<ds_name>/<ds_name>_<time>.log).
+    The disruption_py modules still call logger.verbose(), so the level and the bound method have to exist anyway.
     Idempotent: safe to call once per process or many times.
     """
     try:
@@ -43,22 +58,6 @@ def _register_verbose_level():
         logger.level("VERBOSE", color="<dim>", no=VERBOSE_LEVEL_NO)
     if not hasattr(logger.__class__, "verbose"):
         logger.__class__.verbose = partialmethod(logger.__class__.log, "VERBOSE")
-
-
-def passive_log_settings() -> LogSettings:
-    """LogSettings that leave this process's loguru sinks alone.
-
-    disruption_py's setup_logging and reset_handlers call logger.remove(),
-    which would drop the workflow's log file sink (logs/<ds_name>/<ds_name>_<time>.log).
-    The preset setup flag skips both, so disruption_py logs through the caller's sinks.
-
-    Returns:
-        LogSettings that leave the caller's loguru sinks in place.
-    """
-    _register_verbose_level()
-    return LogSettings(
-        file_path=None, console_level="VERBOSE", _logging_has_been_setup=True
-    )
 
 
 def summary(
@@ -118,7 +117,12 @@ def retrieve_shot(
     retrieval_settings: RetrievalSettings,
     snap: bool = False,
 ) -> xr.Dataset | None:
-    """One shot through disruption-py, in this process and through the caller's log sinks.
+    """Retrieve one shot through disruption-py, in this process and through the log sinks of the caller.
+
+    get_shots_data runs every retrieval in a worker process, even for one shot,
+    so the errors kept by the hooks (keep_retrieval_errors) would never reach this process.
+    Each call opens and closes its own MDSplus connection,
+    so reads in concurrent threads never share an MDSplus socket and a broken socket is never reused.
 
     Args:
         tokamak: The device.
@@ -129,16 +133,34 @@ def retrieve_shot(
 
     Returns:
         The retrieval on dims (shot, time), or None when disruption-py returned nothing.
+
+    Raises:
+        ConnectionError: If the MDSplus connection cannot be opened,
+            so a workflow that retries on OSError reads the shot again.
     """
-    result = get_shots_data(
+    _register_verbose_level()
+    retrieval_settings.resolve()
+    # Errors kept by an earlier retrieval of the shot that no caller took
+    _retrieval_errors.pop(shot, None)
+    database = get_database(tokamak)
+    mds_connection_string = config(tokamak).inout.mds.mdsplus_connection_string
+    try:
+        process_mds_connection = ProcessMDSConnection(mds_connection_string)
+    except Exception as error:
+        # The MDSplus client raises its own classes, and a connection fails only on the link or the server
+        raise ConnectionError(
+            f"Shot {shot}: no connection to {mds_connection_string}, {error!r}"
+        ) from error
+    retrieval_manager = RetrievalManager(
         tokamak=tokamak,
-        shotlist_setting=[shot],
-        retrieval_settings=retrieval_settings,
-        output_setting=DatasetOutputSetting(path=False),
-        log_settings=passive_log_settings(),
-        num_processes=1,
+        process_database=database,
+        process_mds_conn=process_mds_connection,
     )
-    if empty_result(result):
+    try:
+        result = retrieval_manager.get_shot_data(shot, retrieval_settings)
+    finally:
+        process_mds_connection.conn.disconnect()
+    if result is None or empty_result(result):
         return None
     if snap:
         last_time = float(result["time"].values.max())
@@ -148,14 +170,12 @@ def retrieve_shot(
 
 
 def empty_result(result: xr.Dataset) -> bool:
-    """Check whether get_shots_data returned no usable data for a shot.
+    """Check whether a disruption-py retrieval returned no usable data for a shot.
 
-    When a retrieval fails (a missing MDSplus tree, say), get_shots_data logs the error
-    and returns an empty dataset without the shot and time index variables,
-    which set_index would choke on.
+    A dataset without the shot and time index variables would make set_index fail.
 
     Args:
-        result: What get_shots_data returned.
+        result: What the retrieval returned.
 
     Returns:
         True when the result has no shot or time data.
@@ -163,12 +183,73 @@ def empty_result(result: xr.Dataset) -> bool:
     return "shot" not in result or "time" not in result or result["time"].size == 0
 
 
+def keep_retrieval_errors(hook: Callable) -> Callable:
+    """Wrap a physics method or a setting hook so an error it raises is kept for its shot, then raised on.
+
+    disruption-py logs the error of a physics method and fills its columns with NaN,
+    and the error of a setting hook leaves the shot with no data,
+    so the caller learns what went wrong only from retrieval_failure_reason.
+    The shot is the shot_id of the params argument, passed by keyword or last.
+
+    Args:
+        hook: The function to wrap.
+
+    Returns:
+        The wrapped function.
+    """
+
+    @wraps(hook)
+    def wrapper(*args, **kwargs):
+        params = kwargs["params"] if "params" in kwargs else args[-1]
+        try:
+            return hook(*args, **kwargs)
+        except Exception as error:
+            errors_of_shot = _retrieval_errors.setdefault(params.shot_id, [])
+            errors_of_shot.append((hook.__name__, error))
+            raise
+
+    return wrapper
+
+
+def retrieval_failure_reason(shot: int) -> str | None:
+    """Take the errors kept for a shot (keep_retrieval_errors) and describe them as a failure reason.
+
+    An error passed on through several wrapped hooks is named once, by the first hook that raised it.
+
+    Args:
+        shot: Shot number.
+
+    Returns:
+        None when no hook raised, else the hooks and their errors.
+
+    Raises:
+        OSError: If any error is a LOST_CONNECTION_ERRORS one,
+            so a workflow that retries on OSError reads the shot again.
+    """
+    errors_kept = _retrieval_errors.pop(shot, [])
+    errors_distinct: list[tuple[str, Exception]] = []
+    ids_seen: set[int] = set()
+    for name, error in errors_kept:
+        if id(error) in ids_seen:
+            continue
+        ids_seen.add(id(error))
+        errors_distinct.append((name, error))
+    if not errors_distinct:
+        return None
+    reason = ", ".join(f"{name} raised {error!r}" for name, error in errors_distinct)
+    for _, error in errors_distinct:
+        if isinstance(error, LOST_CONNECTION_ERRORS):
+            raise OSError(f"Shot {shot}: lost the data server, {reason}") from error
+    return f"{reason}."
+
+
 def injected_power(
     params: PhysicsMethodParams, node: str, tree_name: str, time_scale: float = 1.0
 ) -> np.ndarray:
     """Place an injected heating power record on the timebase (injected_power_on_grid), in the record's units.
 
-    0 when the shot has no record, that heating system did not run.
+    0 when the shot has no record (ABSENT_RECORD_ERRORS), that heating system did not run.
+    Any other read error is raised, so a lost connection never reads as zero power.
     A stray t = 0 sample closing the record (DIII-D echpwrc) is dropped.
 
     Args:
@@ -184,7 +265,7 @@ def injected_power(
         power, record_time = params.mds_conn.get_data_with_dims(
             node, tree_name=tree_name
         )
-    except mdsExceptions.MdsException:
+    except ABSENT_RECORD_ERRORS:
         params.logger.debug("no {node} record, taking 0", node=node)
         return np.zeros(len(params.times))
     if record_time.size > 1 and record_time[-1] == 0:

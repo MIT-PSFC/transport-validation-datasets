@@ -17,15 +17,19 @@ import numpy as np
 import xarray as xr
 from disruption_py.machine.tokamak import Tokamak
 from disruption_py.settings import RetrievalSettings
+from disruption_py.workflow import get_database
 from loguru import logger
 
-from transport_validation_datasets.dispy_utils import retrieve_shot
+from transport_validation_datasets.dispy_utils import (
+    retrieval_failure_reason,
+    retrieve_shot,
+)
 from transport_validation_datasets.gp_fitting.batch_io import ShotFitInput
 from transport_validation_datasets.machine.d3d.dispy_methods import (
     R0,
     D3DMethods,
-    DispyEfitNicknameSetting,
     Uniform1kHzTimeSetting,
+    dispy_efit_tree,
 )
 from transport_validation_datasets.machine.d3d.ida import (
     IdaDatabase,
@@ -39,6 +43,7 @@ from transport_validation_datasets.machine.generic import (
     channel_fit_rows,
     channel_rows_at_times,
     nearest_usable_reconstructions,
+    profile_sample_mask,
     rho_tor_norm_rows,
     snap_to_grid,
 )
@@ -52,7 +57,7 @@ ZERO_D_RUN_METHODS = [
     "get_efit_scalars",  # wmhd, volume, beta_tor_norm
     "get_line_average_density",  # n_e_line_average
     "get_radiated_power",  # p_rad
-    "get_heating_powers",  # p_nbi, p_ech
+    "get_heating_powers",  # p_nbi, p_ech, p_helicon
     "get_boundary_parameters",  # aminor, rsurf, kappa, tritop, tribot
 ]
 # Standardized name -> disruption-py column, SI. ip_measured keeps its source sign.
@@ -71,11 +76,9 @@ ZERO_D_SOURCES = {
     "power_radiated": "p_rad",
     "power_nbi": "p_nbi",
     "power_ec": "p_ech",
+    # The schema has no helicon channel and DIII-D has no lower hybrid
+    "power_lh": "p_helicon",
 }
-
-# An IDA slice whose Te error at the axis exceeds this fraction of Te there is an unconstrained core fit and is dropped.
-# Ramp-up IDA-lite fits reach Te(0) = 47 +- 30 keV at n_e_line 5e18 (204180).
-MAX_CORE_TE_RELATIVE_ERROR = 0.5
 
 # The IDA databases, searched in priority order: a shot is read from the first database that has a file for it,
 # and patterns may hold * wildcards. A database with a shotlist (a file in machine/d3d) only serves the shots on it.
@@ -154,18 +157,24 @@ SIGNAL_ATTRS = {
             "smoothed by a centered 50 ms boxcar applied twice to the raw channels (non-causal), clipped at 0"
         ),
     },
-    "power_nbi": {"description": "Neutral beam power injected into the vessel (pinj)"},
+    "power_nbi": {
+        "description": "Neutral beam power injected into the vessel (pinj), zero outside its record and on shots without beams"
+    },
     "power_ic": {
-        "description": "Ion cyclotron heating power, zero (fast wave unused in these campaigns)",
+        "description": "Ion cyclotron heating power, zero (the ICRF system holds no power record in these campaigns)",
     },
     "power_lh": {
-        "description": "Lower hybrid heating power, zero (DIII-D has no LHCD)"
+        "description": (
+            "Helicon (476 MHz fast wave) net launched power, forward minus reflected over both couplers (rf twapwr), "
+            "stored here since the schema has no helicon channel and DIII-D has no lower hybrid. "
+            "Zero outside its record and on shots without the helicon"
+        ),
     },
     "power_ec": {
-        "description": "Electron cyclotron power injected into the vessel (echpwrc)"
+        "description": "Electron cyclotron power injected into the vessel (echpwrc), zero outside its record and on shots without ECH"
     },
     "ida_psi_n": {
-        "description": "Normalized poloidal flux of the IDA profile points, of IDA's own reconstruction",
+        "description": "Normalized poloidal flux of the IDA profile points, from the reconstruction IDA uses",
         "units": "1",
     },
     "ida_t_e": {
@@ -196,10 +205,14 @@ class D3DSettings(DeviceSettings):
             A shot without a run under it is skipped.
         ida_databases: The IDA databases in priority order, one {"pattern", "shotlist"} table each,
             shotlist optional (see DEFAULT_IDA_DATABASES).
+        max_ida_lookahead: Longest time an IDA fit window may reach past its slice time [s],
+            a slice reaching further is dropped at the read (ida_dataset).
+            The slices keep their window-center times, so a stored IDA profile uses data up to this long after its time.
     """
 
     runtag: str = "DISPY"
     ida_databases: list = field(default_factory=lambda: list(DEFAULT_IDA_DATABASES))
+    max_ida_lookahead: float = 0.030
 
 
 class D3DDataWorkflow(DataWorkflow):
@@ -207,11 +220,14 @@ class D3DDataWorkflow(DataWorkflow):
 
     settings_cls = D3DSettings
     signal_attrs = SIGNAL_ATTRS
-    # The profiles are IDA's own GP fits, carried onto the fit grid rather than refit
+    # The profiles are the GP fits IDA makes, carried onto the fit grid rather than refit
     fit_methods = ("ida",)
     prefit_profiles = True
     # No release permission for DIII-D data yet
     publishable = False
+    # A lost link to the SQL or MDSplus servers (dispy_efit_tree, _retrieval_failure) or to /fusion,
+    # every other error is recorded with the shot
+    transient_read_errors = (OSError,)
 
     min_pulse_length = 0.5
     min_filter = {
@@ -224,7 +240,7 @@ class D3DDataWorkflow(DataWorkflow):
     max_filter = {"greenwald_fraction": 2.0}
     # Only obvious spikes, these signals tend to be noisy on DIII-D
     transient_filter = {"power_ohm": (10e6, 0.0), "power_radiated": (15e6, 0.0)}
-    # Fitted to 53 hand-labeled crashes of the 2026-10 pulls (filter_tune review):
+    # Fitted to 53 hand-labeled crashes:
     # every real event falls by at least 0.5 of the peak within 50 ms (impurity injections, reconnection events, one EFIT spike),
     # often stepping down over 30-50 ms, while the largest normal sawtooth crash (203540) falls 0.47.
     # The smallest labeled crash loses 0.26 MJ, so the 100 kJ floor only keeps low-energy shots' noise out.
@@ -273,7 +289,10 @@ class D3DDataWorkflow(DataWorkflow):
         The measured 0D signals are placed causally (signal_on_grid),
         while the EFIT scalars, the GEQDSK block and the IDA slices are snapped to the nearest grid time
         without interpolation.
-        Both retrievals read the DISPY EFIT tree, so a shot without a DISPY run fails both.
+        The DISPY EFIT tree of the shot is found once (dispy_efit_tree), and both retrievals read it.
+        A hook that raised in either retrieval fails the shot with its error,
+        since disruption-py would only leave NaN columns or no data,
+        and a lost data server raises OSError (_retrieval_failure), so the next run retries the shot.
 
         Args:
             shot: Shot number to read.
@@ -283,23 +302,36 @@ class D3DDataWorkflow(DataWorkflow):
         """
         ida_path = find_ida_path(shot, self.ida_databases)
         if ida_path is None:
-            self.record_failed_shot(shot, "No IDA file in any database.")
+            # No failure note, so a database filled in later is searched on the next run
+            logger.warning(f"Shot {shot}: no IDA file in any database, skipped")
             return None
-        ds_0d = _get_zero_d_dataset(shot, self.settings.runtag)
-        if ds_0d is None:
-            self.record_failed_shot(
-                shot,
-                f"No 0D data, no EFIT run under runtag {self.settings.runtag} or none at 1 kHz.",
-            )
+        database = get_database(Tokamak.D3D)
+        efit_tree = dispy_efit_tree(database, shot, self.settings.runtag)
+        ds_0d = _retrieve(shot, efit_tree, ZERO_D_RUN_METHODS, [D3DMethods])
+        failure_reason = _retrieval_failure(shot, ds_0d, "0D data")
+        if failure_reason is not None:
+            self.record_failed_shot(shot, failure_reason)
             return None
-        ds_equilibrium = _get_geqdsk_dataset(shot, self.settings.runtag)
-        # A missing GEQDSK node leaves NaN columns and no COCOS number
-        if ds_equilibrium is None or "cocos" not in ds_equilibrium.attrs:
-            self.record_failed_shot(shot, "No GEQDSK reconstruction.")
+        ds_equilibrium = _retrieve(
+            shot,
+            efit_tree,
+            ["get_geqdsk_parameters"],
+            [D3DMethods.get_geqdsk_parameters],
+        )
+        failure_reason = _retrieval_failure(shot, ds_equilibrium, "GEQDSK block")
+        if failure_reason is not None:
+            self.record_failed_shot(shot, failure_reason)
             return None
 
         timebase = ds_0d["time"].values
-        ds_ida_native = ida_dataset(ida_path, shot)
+        ds_ida_native = ida_dataset(ida_path, shot, self.settings.max_ida_lookahead)
+        if ds_ida_native.sizes["idx"] == 0:
+            max_lookahead_ms = self.settings.max_ida_lookahead * 1e3
+            self.record_failed_shot(
+                shot,
+                f"No IDA slice left after dropping those whose fit window ends over {max_lookahead_ms:g} ms after the slice time.",
+            )
+            return None
         ds_ida_snapped = snap_to_grid(ds_ida_native, timebase)
         ds_ida = ds_ida_snapped.set_index(idx=["shot", "time"]).unstack("idx")
         if not ds_ida["ida_t_e"].notnull().any():
@@ -313,10 +345,8 @@ class D3DDataWorkflow(DataWorkflow):
             source: name for name, source in ZERO_D_SOURCES.items() if source != name
         }
         ds = ds.rename(rename)
-        # DIII-D's ICRF is unused in these campaigns and it has no lower hybrid
-        powers_absent = absent_heating_powers(
-            ds["ip_measured"], ("power_ic", "power_lh")
-        )
+        # The ICRF system of DIII-D holds no power record in these campaigns
+        powers_absent = absent_heating_powers(ds["ip_measured"], ("power_ic",))
         ds = ds.assign(powers_absent)
         # Added to disruption-py's source stamp, not in place of it
         ds.attrs.update(
@@ -325,21 +355,42 @@ class D3DDataWorkflow(DataWorkflow):
                 # Per shot like cocos, the stack stage stores it as the r0 variable
                 "r0": R0,
                 "efit_runtag": self.settings.runtag,
+                "efit_tree": efit_tree,
                 "ida_database": str(ida_path.parent),
             }
         )
         apply_signal_attrs(ds, SIGNAL_ATTRS)
         return ds
 
+    def prefit_dropped_samples(self, ds_shot: xr.Dataset) -> np.ndarray:
+        """Mark the grid times with an IDA reading that prepare_fit_input stages no slice for.
+
+        Those are the times with ne but no Te (_ida_slice_mask) and the slices _screened_ida_rows drops whole.
+
+        Args:
+            ds_shot: One shot's dataset, shot dim squeezed out.
+
+        Returns:
+            (n_t,) True at the dropped samples.
+        """
+        has_slice = _ida_slice_mask(ds_shot)
+        slice_times = ds_shot["time"].values[has_slice]
+        *_, mask_slice_dropped = _screened_ida_rows(ds_shot, slice_times)
+        mask_staged = np.zeros(has_slice.size, dtype=bool)
+        index_slices = np.flatnonzero(has_slice)
+        index_staged = index_slices[~mask_slice_dropped]
+        mask_staged[index_staged] = True
+        mask_reading = profile_sample_mask(ds_shot)
+        return mask_reading & ~mask_staged
+
     def prepare_fit_input(self, shot: int, ds: xr.Dataset) -> ShotFitInput | None:
         """Map one shot's IDA slices onto rho_tor_norm for the ida fit method.
 
-        1: Map each slice's psi_N points onto rho_tor_norm through the q profile of the nearest usable reconstruction
-        2: Convert to the fit units (Te [keV], ne [1e20 m^-3])
-        3: Drop the slices whose Te error at the axis exceeds MAX_CORE_TE_RELATIVE_ERROR of Te there,
-           an unconstrained core fit
+        1: Convert to the fit units (Te [keV], ne [1e20 m^-3]),
+           and drop the points and slices no fit may use (_screened_ida_rows)
+        2: Map each slice's psi_N points onto rho_tor_norm through the q profile of the nearest usable reconstruction
 
-        IDA's psi_N comes from its own reconstruction, which the files do not name, while q comes from the DISPY EFIT.
+        IDA's psi_N comes from the reconstruction IDA uses, which the files do not name, while q comes from the DISPY EFIT.
 
         Args:
             shot: Shot number being staged.
@@ -349,14 +400,22 @@ class D3DDataWorkflow(DataWorkflow):
             The fit input, or None when the shot has no IDA slice.
         """
         ds_shot = ds.squeeze("shot", drop=True)
-        has_slice = ds_shot["ida_t_e"].notnull().any("ida_point").values
+        has_slice = _ida_slice_mask(ds_shot)
         slice_times = ds_shot["time"].values[has_slice]
         if slice_times.size == 0:
             logger.warning(f"Shot {shot}: no IDA slices to carry over")
             return None
 
+        psi_n_rows, te_y, te_err, ne_y, ne_err, mask_slice_dropped = _screened_ida_rows(
+            ds_shot, slice_times
+        )
+        n_dropped = np.count_nonzero(mask_slice_dropped)
+        if n_dropped:
+            logger.info(
+                f"Shot {shot}: dropped {n_dropped} IDA slices without a usable Te or ne point"
+            )
+
         eq_index = nearest_usable_reconstructions(ds_shot, slice_times)
-        psi_n_rows = channel_rows_at_times(ds_shot["ida_psi_n"], slice_times)
         qpsi = ds_shot["qpsi"].transpose("time", "psi_idx").values
         rho_tor_norm = rho_tor_norm_rows(
             psi_n_rows, eq_index, qpsi, self.settings.sol_extension
@@ -365,25 +424,6 @@ class D3DDataWorkflow(DataWorkflow):
         if n_unmapped:
             logger.debug(
                 f"Shot {shot}: no usable equilibrium at {n_unmapped} of {eq_index.size} IDA slices"
-            )
-
-        te_y, te_err, ne_y, ne_err = channel_fit_rows(
-            ds_shot, slice_times, prefix="ida"
-        )
-        psi_n_filled = np.where(np.isfinite(psi_n_rows), psi_n_rows, np.inf)
-        i_axis = np.argmin(psi_n_filled, axis=1)
-        slice_rows = np.arange(slice_times.size)
-        te_axis = te_y[slice_rows, i_axis]
-        te_error_axis = te_err[slice_rows, i_axis]
-        with np.errstate(invalid="ignore"):
-            unconstrained_core = te_error_axis > MAX_CORE_TE_RELATIVE_ERROR * te_axis
-        te_y[unconstrained_core] = np.nan
-        ne_y[unconstrained_core] = np.nan
-        n_unconstrained = int(unconstrained_core.sum())
-        if n_unconstrained:
-            logger.info(
-                f"Shot {shot}: dropped {n_unconstrained} IDA slices with a Te error at the axis over "
-                f"{MAX_CORE_TE_RELATIVE_ERROR:g}x Te there"
             )
 
         return ShotFitInput(
@@ -398,7 +438,7 @@ class D3DDataWorkflow(DataWorkflow):
     def fit_plot_channel_groups(
         self, shot: int, fit_input: ShotFitInput
     ) -> list | None:
-        """Label the plotted points as IDA's, its fit on its own psi_N points.
+        """Label the plotted points as the IDA fit points, on the psi_N points of IDA.
 
         Args:
             shot: Shot number being plotted.
@@ -411,8 +451,67 @@ class D3DDataWorkflow(DataWorkflow):
         return [(mask_all, "tab:blue", "IDA fit points")]
 
 
+def _ida_slice_mask(ds_shot: xr.Dataset) -> np.ndarray:
+    """Mark the grid times with an IDA slice, those with any Te point.
+
+    Args:
+        ds_shot: One shot's dataset, shot dim squeezed out, with the IDA readings.
+
+    Returns:
+        (n_t,) True at the slices.
+    """
+    te_present = ds_shot["ida_t_e"].notnull()
+    has_slice = te_present.any("ida_point")
+    return has_slice.values
+
+
+def _screened_ida_rows(
+    ds_shot: xr.Dataset, slice_times: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Read the IDA rows at the slice times in the fit units, with the points and slices no fit may use emptied.
+
+    A point whose value or error is not finite and positive is dropped, separately for Te and ne.
+    A slice is dropped whole when no point with a finite psi_N holds a usable Te or a usable ne,
+    since the stack stage uses a slice only with both profiles.
+    A point with a large error is kept.
+
+    Args:
+        ds_shot: One shot's dataset, shot dim squeezed out, with the IDA readings.
+        slice_times: Grid times of the IDA slices [s].
+
+    Returns:
+        (psi_n_rows, te_y, te_err, ne_y, ne_err, mask_slice_dropped):
+        the (n_slices, n_points) rows, NaN at the dropped points and slices,
+        and the (n_slices,) mask of the slices dropped whole.
+    """
+    psi_n_rows = channel_rows_at_times(ds_shot["ida_psi_n"], slice_times)
+    te_y, te_err, ne_y, ne_err = channel_fit_rows(ds_shot, slice_times, prefix="ida")
+    with np.errstate(invalid="ignore"):
+        mask_te_usable = (te_y > 0) & (te_err > 0)
+        mask_ne_usable = (ne_y > 0) & (ne_err > 0)
+    mask_te_usable &= np.isfinite(te_y) & np.isfinite(te_err)
+    mask_ne_usable &= np.isfinite(ne_y) & np.isfinite(ne_err)
+    te_y[~mask_te_usable] = np.nan
+    te_err[~mask_te_usable] = np.nan
+    ne_y[~mask_ne_usable] = np.nan
+    ne_err[~mask_ne_usable] = np.nan
+
+    mask_psi_n_finite = np.isfinite(psi_n_rows)
+    mask_te_located = mask_te_usable & mask_psi_n_finite
+    mask_ne_located = mask_ne_usable & mask_psi_n_finite
+    has_te = mask_te_located.any(axis=1)
+    has_ne = mask_ne_located.any(axis=1)
+    mask_slice_dropped = ~has_te | ~has_ne
+    for rows in (te_y, te_err, ne_y, ne_err):
+        rows[mask_slice_dropped] = np.nan
+    return psi_n_rows, te_y, te_err, ne_y, ne_err, mask_slice_dropped
+
+
 def _retrieve(
-    shot: int, runtag: str, run_methods: list[str], custom_methods: list
+    shot: int,
+    efit_tree: str,
+    run_methods: list[str],
+    custom_methods: list,
 ) -> xr.Dataset | None:
     """Run one disruption-py retrieval of a shot on the DISPY EFIT and its 1 kHz timebase.
 
@@ -421,7 +520,7 @@ def _retrieve(
 
     Args:
         shot: Shot number.
-        runtag: code_rundb runtag of the EFIT run.
+        efit_tree: The DISPY EFIT tree of the shot (dispy_efit_tree).
         run_methods: Names of the physics methods to run.
         custom_methods: The custom physics methods, or classes holding them.
 
@@ -431,38 +530,36 @@ def _retrieve(
     retrieval_settings = RetrievalSettings(
         run_methods=run_methods,
         custom_physics_methods=custom_methods,
-        efit_nickname_setting=DispyEfitNicknameSetting(runtag),
+        efit_nickname_setting=efit_tree,
         time_setting=Uniform1kHzTimeSetting(),
         only_requested_columns=False,
     )
     return retrieve_shot(Tokamak.D3D, shot, retrieval_settings)
 
 
-def _get_zero_d_dataset(shot: int, runtag: str) -> xr.Dataset | None:
-    """Retrieve the 0D signals of ZERO_D_RUN_METHODS, under the disruption-py column names.
+def _retrieval_failure(shot: int, ds: xr.Dataset | None, label: str) -> str | None:
+    """Describe why a retrieval of a shot failed, from the errors its hooks kept (retrieval_failure_reason).
+
+    A lost data server raises OSError there, so the next run retries the shot.
+    No data without a kept error raises OSError too.
+    Outside the hooks disruption-py fails at the SQL read of the disruption time,
+    at the closing of the trees, both links to a server, or on a fault in disruption-py, which its log names.
+    The timebase hook raises on an EFIT too short for the two grid times the setup needs.
 
     Args:
         shot: Shot number.
-        runtag: code_rundb runtag of the EFIT run.
+        ds: What the retrieval returned.
+        label: What the retrieval reads, for the reason.
 
     Returns:
-        The signals on dims (shot, time), or None when the retrieval failed.
+        None when the retrieval succeeded, else the reason to record.
+
+    Raises:
+        OSError: If disruption-py returned no data and no hook raised.
     """
-    return _retrieve(shot, runtag, ZERO_D_RUN_METHODS, [D3DMethods])
-
-
-def _get_geqdsk_dataset(shot: int, runtag: str) -> xr.Dataset | None:
-    """Retrieve the GEQDSK block of the DISPY EFIT (D3DMethods.get_geqdsk_parameters).
-
-    A retrieval of its own, since the COCOS number rides on the block's attributes.
-
-    Args:
-        shot: Shot number.
-        runtag: code_rundb runtag of the EFIT run.
-
-    Returns:
-        The block on dims (shot, time, ...), or None when the retrieval failed.
-    """
-    return _retrieve(
-        shot, runtag, ["get_geqdsk_parameters"], [D3DMethods.get_geqdsk_parameters]
-    )
+    failure_reason = retrieval_failure_reason(shot)
+    if failure_reason is None and ds is None:
+        raise OSError(
+            f"Shot {shot}: disruption-py returned no {label} and no hook raised, see the log"
+        )
+    return failure_reason

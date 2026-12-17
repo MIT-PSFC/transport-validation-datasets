@@ -249,6 +249,7 @@ def test_regression_slice_fits_usable(method):
         pytest.skip(f"fit method '{method}' is not implemented yet")
 
     so = outputs[SHOT]
+    shot_input = batch.shot_inputs[SHOT]
     # Only what is written is held to non-negative values.
     # Past it akho's SOL may dip a hair below zero toward the outer anchors.
     stored = X_STAR <= STORED_RHO_TOR_NORM_MAX + 1e-9
@@ -256,5 +257,21 @@ def test_regression_slice_fits_usable(method):
         status = int(getattr(so, f"{name}_status")[0])
         assert status in (STATUS_OK, STATUS_REPAIRED), f"{name} status {status}"
         fit = getattr(so, f"{name}_fit")[0]
-        assert np.isfinite(fit).all()
-        assert (fit[stored] >= 0.0).all()
+        mask_fit_expected = np.ones(X_STAR.size, dtype=bool)
+        if method == "ida":
+            # The ida worker carries a fit made elsewhere and is NaN past its outermost point (test_ida_worker.py)
+            y_points = getattr(shot_input, f"{name}_y")[0]
+            err_points = getattr(shot_input, f"{name}_err")[0]
+            x_points = shot_input.x[0]
+            mask_x_finite = np.isfinite(x_points)
+            mask_y_finite = np.isfinite(y_points)
+            mask_err_finite = np.isfinite(err_points)
+            mask_point = mask_x_finite & mask_y_finite & mask_err_finite
+            x_usable = x_points[mask_point]
+            x_outermost = x_usable.max()
+            mask_fit_expected = X_STAR <= x_outermost
+        fit_expected = fit[mask_fit_expected]
+        mask_stored_expected = stored & mask_fit_expected
+        fit_stored_expected = fit[mask_stored_expected]
+        assert np.isfinite(fit_expected).all()
+        assert (fit_stored_expected >= 0.0).all()

@@ -1,6 +1,6 @@
 """The DIII-D IDA profile databases, and one IDA file's slices as unprocessed readings.
 
-IDA (integrated data analysis) fits Te and ne with a GP on its own poloidal flux grid,
+IDA (integrated data analysis) fits Te and ne with a GP on the poloidal flux grid of its reconstruction,
 and the workflow carries those fits onto rho_tor_norm (the ida fit method).
 No disruption-py or MDSplus here, so all of it is testable offline.
 """
@@ -20,6 +20,9 @@ D3D_DIR = Path(__file__).parent
 
 # IDA file variable (with an _err companion) -> standardized reading name
 IDA_READINGS = {"T_e": "ida_t_e", "n_e": "ida_n_e"}
+
+# Float rounding of a window end minus its slice time stays far below this [s]
+LOOKAHEAD_TOLERANCE = 1e-6
 
 
 @dataclass(frozen=True)
@@ -136,17 +139,21 @@ def find_ida_shots(databases: list[IdaDatabase]) -> list[int]:
     return sorted(shots)
 
 
-def ida_dataset(path: Path, shot: int) -> xr.Dataset:
+def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
     """Read one IDA file's slices as unprocessed readings, ready for snap_to_grid.
 
-    Each IDA slice is the GP fit of Te and ne on IDA's own psi_N points, with its 1-sigma error.
+    Each IDA slice is the GP fit of Te and ne on the psi_N points of IDA, with its 1-sigma error.
     The psi_N points are static per file and only differ between databases,
     but they are repeated per slice so they place like the readings.
     Times are milliseconds in the file.
+    Each fit uses the data of a window centered on its slice time, from time_win_start to time_win_end [s].
+    A slice whose window ends more than max_lookahead after its time is dropped.
+    A file or slice without a window end is kept, since IDA-lite fits a 20 ms window by default.
 
     Args:
         path: The IDA file.
         shot: Shot number.
+        max_lookahead: Longest time a fit window may reach past its slice time [s].
 
     Returns:
         ida_psi_n, ida_t_e [eV], ida_n_e [m^-3] and their _error on ("idx", "ida_point"),
@@ -154,6 +161,21 @@ def ida_dataset(path: Path, shot: int) -> xr.Dataset:
     """
     with xr.open_dataset(path) as ida_file:
         ida = ida_file.load().sortby("time")
+    if "time_win_end" in ida:
+        time_slice = ida["time"].values / 1e3
+        time_window_end = ida["time_win_end"].values
+        lookahead = time_window_end - time_slice
+        lookahead_limit = max_lookahead + LOOKAHEAD_TOLERANCE
+        with np.errstate(invalid="ignore"):
+            mask_lookahead_over = lookahead > lookahead_limit
+        n_over = np.count_nonzero(mask_lookahead_over)
+        if n_over:
+            max_lookahead_ms = max_lookahead * 1e3
+            logger.info(
+                f"Shot {shot}: dropped {n_over} of {time_slice.size} IDA slices "
+                f"whose fit window ends over {max_lookahead_ms:g} ms after the slice"
+            )
+        ida = ida.isel(time=~mask_lookahead_over)
     ida_time = ida["time"].values / 1e3
     psi_n_points = np.asarray(ida["psi_n"].values, dtype=float)
     psi_n_rows = np.tile(psi_n_points, (ida_time.size, 1))
