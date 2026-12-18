@@ -14,7 +14,7 @@ from mkgp.core.kernels import Gibbs_Kernel, Tanh_WarpingFunction
 from transport_validation_datasets.gp_fitting.batch_io import FitBounds
 
 # Hyperparameters, order [var, l1, l2, lw]:
-# amplitude,
+# amplitude, in the units mkgp fits in (the values less their mean, divided by their largest deviation from it),
 # core (small-rho) length scale,
 # edge (large-rho) length scale,
 # and tanh transition width.
@@ -60,6 +60,8 @@ def bounds_for(fit_bounds: FitBounds) -> np.ndarray:
     """Build the optimizer bounds of [var, l1, l2, lw].
 
     var and l1 take the variable's staged knobs.
+    The var bounds apply in the units mkgp fits in,
+    the values less their mean, divided by their largest deviation from it.
     l2 runs 0.05-0.5 and lw 0.05-0.2 for every variable.
     The optimizer draws its random restarts uniform in log10 between the bounds.
 

@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from transport_validation_datasets.gp_fitting.batch_io import (
+    CAPPED_NO_FIT,
     STATUS_CULLED,
     STATUS_REPAIRED,
     FitAnchors,
@@ -74,6 +75,8 @@ class VariableFit:
         grad_std: (n_x,) latent derivative std.
         hyps: Method-specific hyperparameter diagnostics, or None.
         status: STATUS_* code for this slice.
+        capped: The optimizer of the fit stopped at its iteration cap,
+            None when the slice was not fit or the method does not record it.
     """
 
     fit: np.ndarray | None
@@ -82,6 +85,7 @@ class VariableFit:
     grad_std: np.ndarray | None
     hyps: np.ndarray | None
     status: int
+    capped: bool | None = None
 
 
 @dataclass
@@ -159,6 +163,14 @@ def map_slices(
                         np.full((so.te_fit.shape[0], vf.hyps.size), np.nan),
                     )
                 getattr(so, f"{var}_hyps")[result.i_time, :] = vf.hyps
+            if vf.capped is not None:
+                if getattr(so, f"{var}_capped") is None:
+                    setattr(
+                        so,
+                        f"{var}_capped",
+                        np.full(so.te_fit.shape[0], CAPPED_NO_FIT, dtype=np.int8),
+                    )
+                getattr(so, f"{var}_capped")[result.i_time] = int(vf.capped)
 
     n_total = len(tasks)
     n_done = 0
@@ -215,6 +227,32 @@ def _print_repair_tallies(outputs: dict[int, ShotFitOutput]):
             )
 
 
+def _print_capped_tallies(outputs: dict[int, ShotFitOutput]):
+    """Print how many fits of the batch stopped at the optimizer iteration cap, for methods that record it.
+
+    Args:
+        outputs: Per-shot fit outputs.
+    """
+    counts = {}
+    for var in ("te", "ne"):
+        capped_rows = [
+            getattr(so, f"{var}_capped")
+            for so in outputs.values()
+            if getattr(so, f"{var}_capped") is not None
+        ]
+        if not capped_rows:
+            continue
+        capped_all = np.concatenate(capped_rows)
+        mask_capped = capped_all == 1
+        mask_fit = capped_all != CAPPED_NO_FIT
+        n_capped = int(mask_capped.sum())
+        n_fit = int(mask_fit.sum())
+        counts[var] = f"{n_capped} of {n_fit}"
+    if counts:
+        tallies = ", ".join(f"{var} {count}" for var, count in counts.items())
+        print(f"[fit_worker] fits stopped at the optimizer cap: {tallies}", flush=True)
+
+
 def run_worker_cli(
     fit_batch_fn: Callable[..., dict[int, ShotFitOutput]],
     prog: str,
@@ -253,4 +291,5 @@ def run_worker_cli(
     outputs = fit_batch_fn(batch, num_workers=num_workers)
     pack_fit_results(args.output, outputs, batch.x_star, args.input)
     _print_repair_tallies(outputs)
+    _print_capped_tallies(outputs)
     print(f"[fit_worker] wrote results to {args.output}", flush=True)

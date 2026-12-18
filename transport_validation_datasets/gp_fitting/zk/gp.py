@@ -50,6 +50,58 @@ OPTIMIZER_MAXITER = 100
 # mkgp blends points closer than some value (0.005 by default) in x into one.
 # A threshold far below any channel spacing turns the blending off.
 MKGP_BLEND_DX = 1.0e-9
+# mkgp prints this line, and nothing else, when an Adam ascent stops at OPTIMIZER_MAXITER
+# before a step changes the LML by less than OPTIMIZER_LML_TOLERANCE.
+# An ascent whose last allowed step also meets the tolerance prints it too.
+_ADAM_CAP_MESSAGE = (
+    "Maximum number of iterations performed on adaptive moment estimation search."
+)
+
+
+class _CapRecordingGaussianProcess(GaussianProcess):
+    """mkgp GaussianProcess that records each Adam ascent it runs.
+
+    Attributes:
+        adam_runs: (stopped at the iteration cap, final LML) of each ascent, in run order.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.adam_runs: list[tuple[bool, float]] = []
+
+    def _gp_adam_optimizer(self, *args, **kwargs):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            kernel, lml = super()._gp_adam_optimizer(*args, **kwargs)
+        # A predict-only fit sets _imax to 0, its ascent takes no step and is no fit
+        if self._imax > 0:
+            text_printed = printed.getvalue()
+            stopped_at_cap = _ADAM_CAP_MESSAGE in text_printed
+            self.adam_runs.append((stopped_at_cap, float(lml)))
+        return kernel, lml
+
+
+def _winning_ascent_capped(gp: _CapRecordingGaussianProcess) -> bool:
+    """Check whether the Adam ascent that gave the fitted hyperparameters stopped at the iteration cap.
+
+    mkgp keeps the ascent with the highest LML among its restarts
+    and reports the LML at the hyperparameters of that ascent,
+    so the winning ascent is the recorded one whose LML is nearest it.
+
+    Args:
+        gp: A fitted GaussianProcess from _fit_from_start.
+
+    Returns:
+        True if the winning ascent stopped at OPTIMIZER_MAXITER, False if it met the tolerance or no ascent ran.
+    """
+    lml_fit = gp.get_gp_lml()
+    runs_finite = [(capped, lml) for capped, lml in gp.adam_runs if np.isfinite(lml)]
+    if not runs_finite or lml_fit is None or not np.isfinite(lml_fit):
+        return False
+    lml_runs = np.array([lml for _, lml in runs_finite])
+    lml_distance = np.abs(lml_runs - lml_fit)
+    index_winner = int(np.argmin(lml_distance))
+    return runs_finite[index_winner][0]
 
 
 @dataclass
@@ -62,6 +114,8 @@ class ProfileFit:
         grad: (n_x,) posterior derivative d/drho, 0 where fit is clipped.
         grad_std: (n_x,) latent derivative std.
         hyps: Fitted [var, l1, l2, lw].
+        capped: The Adam ascent of the fitted hyperparameters stopped at OPTIMIZER_MAXITER
+            before a step changed the LML by less than OPTIMIZER_LML_TOLERANCE.
     """
 
     fit: np.ndarray
@@ -69,6 +123,7 @@ class ProfileFit:
     grad: np.ndarray
     grad_std: np.ndarray
     hyps: np.ndarray
+    capped: bool
 
 
 def run_gp(
@@ -85,7 +140,7 @@ def run_gp(
     nrestarts=NRESTARTS,
     hyp_retries=MAX_HYP_RETRIES,
     seed_salt=0,
-) -> GaussianProcess | None:
+) -> _CapRecordingGaussianProcess | None:
     """Set up the GP with the anchors and fit it.
 
     With optimize=True and hyperparams=None the hyperparameters
@@ -122,7 +177,8 @@ def run_gp(
             (the worker's reseeded repair of a nonphysical fit).
 
     Returns:
-        The fitted GaussianProcess, or None if every attempt failed.
+        The fitted GaussianProcess with the record of its Adam ascents (_CapRecordingGaussianProcess),
+        or None if every attempt failed.
     """
     kbounds = bounds_for(fit_bounds)
     xdata = np.concatenate([data_X, anchors.value[:, 0]])
@@ -176,7 +232,7 @@ def _fit_from_start(
     start: np.ndarray | None,
     nrestarts: int,
     optimize: bool = True,
-) -> GaussianProcess | None:
+) -> _CapRecordingGaussianProcess | None:
     """Build the GP at one start and run mkgp's fit from it.
 
     Args:
@@ -194,7 +250,7 @@ def _fit_from_start(
         AttributeError: If mkgp is not the pinned 3.1.5, which has _imax.
     """
     xdata, ydata, yerr, grad_bc, x_eval = data
-    gp = GaussianProcess()
+    gp = _CapRecordingGaussianProcess()
     kernel = build_kernel(pedestal_rho, start)
     gp.set_kernel(kernel=kernel, kbounds=kbounds, regpar=LML_COMPLEXITY_PENALTY)
     gp.set_raw_data(
@@ -287,6 +343,7 @@ def fit_profile(
     if gp is None:
         return None
     hyps_out = np.asarray(gp.get_gp_kernel().hyperparameters, dtype=float)
+    capped = _winning_ascent_capped(gp)
 
     # Monotonic-edge repair (see the MONO_CHECK_RHO block comment in
     # quality.py): pin the slope to zero wherever the fit rises on the check
@@ -346,4 +403,6 @@ def fit_profile(
     grad_std = np.asarray(gp.get_gp_drv_std(noise_flag=False), dtype=float).ravel()[
         :n_out
     ]
-    return ProfileFit(fit=fit, std=std, grad=grad, grad_std=grad_std, hyps=hyps_out)
+    return ProfileFit(
+        fit=fit, std=std, grad=grad, grad_std=grad_std, hyps=hyps_out, capped=capped
+    )

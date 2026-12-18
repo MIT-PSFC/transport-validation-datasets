@@ -38,6 +38,7 @@ from transport_validation_datasets.filters import (
 )
 from transport_validation_datasets.gp_fitting import registry
 from transport_validation_datasets.gp_fitting.batch_io import (
+    CAPPED_NO_FIT,
     FIT_MODE_SAMPLE,
     FIT_MODE_WINDOW_AVERAGE,
     FIT_MODE_WINDOW_SAMPLE,
@@ -1824,6 +1825,12 @@ class DataWorkflow(ABC):
             "description": "Per-slice fit status",
             "codes": ", ".join(f"{k}={v}" for k, v in STATUS_NAMES.items()),
         }
+        capped_attrs = {
+            "description": (
+                "1 where the optimizer of the fit stopped at its iteration cap, "
+                f"0 where it met its tolerance, {CAPPED_NO_FIT} where the slice was not fit"
+            ),
+        }
         # isclose keeps a grid point that float round-off puts just past the cut
         stored = (x_star <= STORED_RHO_TOR_NORM_MAX) | np.isclose(
             x_star, STORED_RHO_TOR_NORM_MAX
@@ -1867,6 +1874,13 @@ class DataWorkflow(ABC):
                 np.asarray(getattr(so, f"{var}_status"), dtype=np.int8)[None],
                 status_attrs,
             )
+            capped = getattr(so, f"{var}_capped")
+            if capped is not None:
+                data_vars[f"{name}_fit_capped"] = (
+                    ("shot", TIME_DIM),
+                    np.asarray(capped, dtype=np.int8)[None],
+                    capped_attrs,
+                )
             hyps = getattr(so, f"{var}_hyps")
             if hyps is not None:
                 has_hyps = True
@@ -2480,10 +2494,12 @@ class DataWorkflow(ABC):
         ds_fit = self._usable_shot_fit(shot, ds_unprocessed, ds_fit)
         if ds_fit is None:
             return None
-        # A per-method fit diagnostic, kept in the fit files but left out of
-        # the store, where it would be the only string-labelled dimension
+        # Per-method fit diagnostics, kept in the fit files but left out of the store:
+        # the hyperparameters would be its only string-labelled dimension,
+        # and the capped flags exist only for the methods that record them
         if "hyperparameter" in ds_fit.dims:
             ds_fit = ds_fit.drop_dims("hyperparameter", errors="ignore")
+        ds_fit = ds_fit.drop_vars(["t_e_fit_capped", "n_e_fit_capped"], errors="ignore")
         slice_times = np.asarray(
             ds_fit[TIME_COORD].squeeze(EPISODE_DIM, drop=True).values, dtype=float
         )

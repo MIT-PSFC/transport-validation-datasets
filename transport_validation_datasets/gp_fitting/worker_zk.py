@@ -60,6 +60,9 @@ from transport_validation_datasets.gp_fitting.zk.quality import (  # noqa: E402
 FIT_DESCRIPTION = "Nonstationary Gibbs Kernel"
 
 # Columns of the hyps diagnostic arrays in this method's outputs.
+# var is the kernel amplitude in the units mkgp fits in:
+# the values and the value anchors less their mean, divided by their largest deviation from it.
+# It is not comparable between slices whose means differ.
 HYP_NAMES = ("var", "l1", "l2", "lw")
 
 # Core length-scale floor of the smooth-rescue attempt (see _fit_variable).
@@ -68,7 +71,8 @@ HYP_NAMES = ("var", "l1", "l2", "lw")
 SMOOTH_RESCUE_L1_MIN = 0.6
 
 # Amplitude floor of the amplitude-rescue attempt (see _fit_variable).
-# The data are normalized to a max of 1 (scale_per_slice), so a prior amplitude of 1 matches their scale.
+# mkgp fits the values less their mean, divided by their largest deviation from it,
+# so a prior amplitude of 1 matches their scale.
 # Collapsed C-Mod Te fits sat at var ~0.3 against ~3 for healthy ones.
 AMPLITUDE_RESCUE_VAR_MIN = 1.0
 
@@ -106,7 +110,7 @@ def _attempt_fit(
         seed_salt: Restart seed offset for a reseeded retry (see run_gp).
 
     Returns:
-        (fit, std, grad, grad_std, hyps) in the data's own units, or None when
+        The fit in the data's own units with status STATUS_OK, or None when
         cleaning left fewer than min_points channels, the GP fit failed,
         or any of its arrays holds a non-finite value.
         Negative slopes are physical and kept.
@@ -126,12 +130,14 @@ def _attempt_fit(
     arrays = (pf.fit, pf.std, pf.grad, pf.grad_std)
     if not all(np.isfinite(array).all() for array in arrays):
         return None
-    return (
-        pf.fit * scale,
-        pf.std * scale,
-        pf.grad * scale,
-        pf.grad_std * scale,
-        pf.hyps,
+    return VariableFit(
+        fit=pf.fit * scale,
+        std=pf.std * scale,
+        grad=pf.grad * scale,
+        grad_std=pf.grad_std * scale,
+        hyps=pf.hyps,
+        status=STATUS_OK,
+        capped=pf.capped,
     )
 
 
@@ -236,10 +242,10 @@ def _fit_variable(
         )
         if result is None:
             continue
-        peak, biased = _fit_problems(result[0], x_star, x, y, err)
+        peak, biased = _fit_problems(result.fit, x_star, x, y, err)
         if peak is None and not biased:
             status = STATUS_OK if n_attempt == 0 else STATUS_REPAIRED
-            return VariableFit(*result, status=status)
+            return replace(result, status=status)
         last_flagged = (peak, biased)
 
     if last_flagged is None:
@@ -260,10 +266,10 @@ def _fit_variable(
     result = _attempt_fit(cleaned, x_star, min_points, bounds, pedestal_rho)
     if result is None:
         return _no_fit(STATUS_CULLED)
-    peak, biased = _fit_problems(result[0], x_star, x, y, err)
+    peak, biased = _fit_problems(result.fit, x_star, x, y, err)
     if peak is not None or biased:
         return _no_fit(STATUS_CULLED)
-    return VariableFit(*result, status=STATUS_REPAIRED)
+    return replace(result, status=STATUS_REPAIRED)
 
 
 def _fit_slice(task: SliceTask, guarded: bool) -> SliceResult:

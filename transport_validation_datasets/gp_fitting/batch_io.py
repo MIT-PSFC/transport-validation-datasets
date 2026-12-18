@@ -39,6 +39,10 @@ STATUS_SKIPPED = 3  # fewer than min_points valid channels as staged
 # The GP fit raised or returned nothing, or the outlier removal of the worker left fewer than min_points channels
 STATUS_FAILED = 4
 
+# Value of the capped arrays of the result files at a slice that was not fit.
+# At a fit slice they hold 1 where the optimizer stopped at its iteration cap and 0 where it met its tolerance.
+CAPPED_NO_FIT = -1
+
 STATUS_NAMES = {
     STATUS_OK: "ok",
     STATUS_REPAIRED: "repaired",
@@ -186,6 +190,9 @@ class ShotFitOutput:
     The status arrays are (n_t,) int8 STATUS_* codes.
     The hyps arrays are optional method diagnostics ((n_t, n_hyp), NaN where a slice
     was not fit at optimized hyperparameters) workers that have none leave them as None.
+    The capped arrays are optional too, (n_t,) int8:
+    1 where the optimizer of the fit stopped at its iteration cap, 0 where it met its tolerance,
+    and CAPPED_NO_FIT where the slice was not fit.
     """
 
     te_fit: np.ndarray
@@ -201,6 +208,8 @@ class ShotFitOutput:
     time: np.ndarray
     te_hyps: np.ndarray | None = None
     ne_hyps: np.ndarray | None = None
+    te_capped: np.ndarray | None = None
+    ne_capped: np.ndarray | None = None
 
     @classmethod
     def empty(cls, n_t: int, n_x: int, time: np.ndarray) -> "ShotFitOutput":
@@ -486,6 +495,9 @@ def pack_fit_results(
             hyps = getattr(so, f"{var}_hyps")
             if hyps is not None:
                 arrays[f"{shot}:{var}_hyps"] = np.asarray(hyps, dtype=np.float32)
+            capped = getattr(so, f"{var}_capped")
+            if capped is not None:
+                arrays[f"{shot}:{var}_capped"] = np.asarray(capped, dtype=np.int8)
     atomic_write(path, lambda tmp_path: _savez(tmp_path, arrays))
 
 
@@ -497,7 +509,7 @@ def unpack_fit_results(path: Path | str) -> dict[int, ShotFitOutput]:
 
     Returns:
         Per-shot fit outputs, keyed by shot number.
-        Absent hyps keys read back as None.
+        Absent hyps and capped keys read back as None.
     """
     with np.load(path) as data:
         outputs = {}
@@ -506,10 +518,9 @@ def unpack_fit_results(path: Path | str) -> dict[int, ShotFitOutput]:
             for var in FIT_VARIABLES:
                 for name in ("fit", "std", "grad", "grad_std", "status"):
                     kwargs[f"{var}_{name}"] = data[f"{shot}:{var}_{name}"]
-                hyps_key = f"{shot}:{var}_hyps"
-                kwargs[f"{var}_hyps"] = (
-                    data[hyps_key] if hyps_key in data.files else None
-                )
+                for name in ("hyps", "capped"):
+                    key = f"{shot}:{var}_{name}"
+                    kwargs[f"{var}_{name}"] = data[key] if key in data.files else None
             outputs[shot] = ShotFitOutput(**kwargs)
         return outputs
 

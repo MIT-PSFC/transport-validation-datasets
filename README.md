@@ -285,6 +285,9 @@ A shot that is accepted loses its note, so the notes count only the current reje
 Fit stage: the Thomson channels map through the nearest usable reconstruction in reach,
 the Thomson screens in `cleaning.py` run on every sample before fitting,
 and the fit method's own checks give each slice a fit status.
+The zk fits keep the Adam iteration cap of mkgp (`OPTIMIZER_MAXITER`),
+and the fit files record in `t_e_fit_capped` and `n_e_fit_capped` whether the winning ascent of each fit stopped there.
+The stores leave the flags out, with the hyperparameters.
 Each device raises its error bars to its `error_floors` (`cleaning.floor_errors`), recorded in the fit settings:
 on C-Mod 15 percent and 15 eV for Te and 10 percent and 1e18 m^-3 for ne, on TCV 5 percent and 10 eV and 1e18 m^-3, none on MAST.
 DIII-D has none either, its IDA errors are used as they are.
