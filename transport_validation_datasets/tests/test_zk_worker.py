@@ -73,6 +73,7 @@ def _healthy_fit() -> ProfileFit:
     return ProfileFit(
         fit=profile,
         std=np.full_like(profile, 0.05),
+        latent_std=np.full_like(profile, 0.04),
         grad=-2.0 * X_STAR,
         grad_std=np.full_like(profile, 0.1),
         hyps=np.array([2.0, 0.5, 0.3, 0.1]),
@@ -92,12 +93,13 @@ def test_slice_that_raises_fails_alone_in_a_pool_and_raises_serially(monkeypatch
             raise RuntimeError("mkgp blew up")
         healthy = _healthy_fit()
         return VariableFit(
-            healthy.fit,
-            healthy.std,
-            healthy.grad,
-            healthy.grad_std,
-            healthy.hyps,
-            STATUS_OK,
+            fit=healthy.fit,
+            std=healthy.std,
+            latent_std=healthy.latent_std,
+            grad=healthy.grad,
+            grad_std=healthy.grad_std,
+            hyps=healthy.hyps,
+            status=STATUS_OK,
         )
 
     monkeypatch.setattr(worker_zk, "_fit_variable", fit_variable)

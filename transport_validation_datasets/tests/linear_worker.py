@@ -51,6 +51,7 @@ def fit_batch(batch: FitBatch, num_workers: int = 1) -> dict[int, ShotFitOutput]
                 fit = np.interp(x_star, x[ok][order], y[ok][order])
                 getattr(so, f"{var}_fit")[row] = fit
                 getattr(so, f"{var}_std")[row] = FIT_STD
+                getattr(so, f"{var}_latent_std")[row] = FIT_STD
                 getattr(so, f"{var}_grad")[row] = np.gradient(fit, x_star)
                 getattr(so, f"{var}_grad_std")[row] = FIT_STD
                 getattr(so, f"{var}_status")[row] = STATUS_OK

@@ -278,8 +278,8 @@ class D3DMethods:
     def get_line_average_density(params: PhysicsMethodParams):
         r"""Line-averaged electron density [m^-3], \density of the DISPY EFIT tree, else the PCS estimate dssdenest.
 
-        The fallback is read when the tree has no \density record (ABSENT_RECORD_ERRORS)
-        or the record holds no finite positive value.
+        The fallback is read when the tree has no \density record (ABSENT_RECORD_ERRORS),
+        the record is empty, or it holds no finite positive value.
         Replaces the built-in get_density_parameters, which falls back to \d3d::denv2,
         and that reads about 3x higher. dssdenest [1e19 m^-3] matches \density within 1 percent where both exist.
 
@@ -293,9 +293,13 @@ class D3DMethods:
             density_cm3, density_time_ms = params.mds_conn.get_data_with_dims(
                 r"\density", tree_name="_efit_tree"
             )
-            density = density_cm3 * 1e6
         except ABSENT_RECORD_ERRORS:
+            density_cm3 = None
+        # An empty record reads as None, as on the EFIT04 trees of 195015 and 195043
+        if density_cm3 is None:
             density = np.array([np.nan])
+        else:
+            density = density_cm3 * 1e6
         mask_density_finite = np.isfinite(density)
         mask_density_positive = density > 0
         mask_density_usable = mask_density_finite & mask_density_positive

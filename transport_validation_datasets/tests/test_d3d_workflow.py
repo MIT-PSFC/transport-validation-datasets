@@ -205,7 +205,11 @@ def test_efit_scalars_on_their_slices_and_nan_on_invalid_ones():
 
 
 class _StubDensityConnection:
-    """Serves \\density [cm^-3] (or raises TreeNODATA when it is None) and PTDATA dssdenest [1e19 m^-3], both on 0-1000 ms."""
+    """Serves \\density [cm^-3] and PTDATA dssdenest [1e19 m^-3], both on 0-1000 ms.
+
+    \\density raises TreeNODATA when density_cm3 is "absent",
+    and reads as None, as mdsthin returns an empty record, when density_cm3 is None.
+    """
 
     def __init__(self, density_cm3):
         self.density_cm3 = density_cm3
@@ -213,8 +217,10 @@ class _StubDensityConnection:
 
     def get_data_with_dims(self, path, tree_name=None):
         if path == r"\density":
-            if self.density_cm3 is None:
+            if self.density_cm3 == "absent":
                 raise mdsExceptions.TreeNODATA()
+            if self.density_cm3 is None:
+                return None, None
             return np.full(self.time_ms.size, self.density_cm3), self.time_ms
         assert "dssdenest" in path
         return np.full(self.time_ms.size, 5.0), self.time_ms
@@ -236,8 +242,10 @@ def _line_average_density(density_cm3) -> np.ndarray:
 
 
 def test_line_average_density_falls_back_to_pcs_estimate():
-    """\\density [cm^-3] where the DISPY tree has it, else dssdenest [1e19 m^-3] (199264 has no \\density)."""
+    """\\density [cm^-3] where the DISPY tree has it, else dssdenest [1e19 m^-3]:
+    no record (199264), an empty record (195015), NaN, or zeros."""
     np.testing.assert_allclose(_line_average_density(4e13), 4e19)
+    np.testing.assert_allclose(_line_average_density("absent"), 5e19)
     np.testing.assert_allclose(_line_average_density(None), 5e19)
     np.testing.assert_allclose(_line_average_density(np.nan), 5e19)
     np.testing.assert_allclose(_line_average_density(0.0), 5e19)

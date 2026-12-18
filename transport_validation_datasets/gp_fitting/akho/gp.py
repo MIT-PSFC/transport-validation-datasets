@@ -47,6 +47,7 @@ class ResidualFit:
     Attributes:
         fit: (n_x,) posterior mean of the residual.
         std: (n_x,) predictive std of the residual.
+        latent_std: (n_x,) latent std of the residual.
         grad: (n_x,) posterior derivative d/drho of the residual.
         grad_std: (n_x,) latent derivative std of the residual.
         hyps: Optimized RQ kernel hyperparameters (see HYP_NAMES).
@@ -54,6 +55,7 @@ class ResidualFit:
 
     fit: np.ndarray
     std: np.ndarray
+    latent_std: np.ndarray
     grad: np.ndarray
     grad_std: np.ndarray
     hyps: np.ndarray
@@ -125,10 +127,17 @@ def fit_residual(
         return None
 
     fit_y, fit_y_err, fit_dydx, fit_dydx_err = gp.get_gp_results()
+    # A round-off negative latent variance is clipped at 0 before the square root
+    latent_covariance_eval = gp.get_gp_variance(noise_flag=False)
+    latent_covariance = np.asarray(latent_covariance_eval, dtype=float)
+    latent_variance = np.diagonal(latent_covariance)
+    latent_variance_clipped = np.maximum(latent_variance, 0.0)
+    fit_y_latent_err = np.sqrt(latent_variance_clipped)
     _, hyps, _ = gp.get_gp_kernel_details()
     return ResidualFit(
         fit=np.asarray(fit_y, dtype=float).ravel(),
         std=np.asarray(fit_y_err, dtype=float).ravel(),
+        latent_std=np.asarray(fit_y_latent_err, dtype=float).ravel(),
         grad=np.asarray(fit_dydx, dtype=float).ravel(),
         grad_std=np.asarray(fit_dydx_err, dtype=float).ravel(),
         hyps=np.asarray(hyps, dtype=float),

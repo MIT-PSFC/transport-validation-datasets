@@ -97,6 +97,8 @@ def fit_batch(batch: FitBatch, num_workers: int = 1) -> dict[int, ShotFitOutput]
                 profile_error = np.interp(x_star, x_points, err_points, right=np.nan)
                 getattr(shot_output, f"{var}_fit")[row] = profile
                 getattr(shot_output, f"{var}_std")[row] = profile_error
+                # IDA gives one posterior interval, the uncertainty of its profile
+                getattr(shot_output, f"{var}_latent_std")[row] = profile_error
                 gradient = np.gradient(profile, x_star)
                 getattr(shot_output, f"{var}_grad")[row] = gradient
                 getattr(shot_output, f"{var}_grad_std")[row] = stand_in_gradient_error(

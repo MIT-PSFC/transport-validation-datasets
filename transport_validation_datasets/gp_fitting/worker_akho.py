@@ -68,7 +68,13 @@ def _no_fit(status: int) -> VariableFit:
         VariableFit with every array None.
     """
     return VariableFit(
-        fit=None, std=None, grad=None, grad_std=None, hyps=None, status=status
+        fit=None,
+        std=None,
+        latent_std=None,
+        grad=None,
+        grad_std=None,
+        hyps=None,
+        status=status,
     )
 
 
@@ -177,11 +183,13 @@ def _fit_variable(
     # The errors are the GP's alone, the analytic mean's parameter uncertainty is treated as zero.
     fit = scale * (mean_x_star + resid.fit)
     std = scale * resid.std
+    latent_std = scale * resid.latent_std
     grad = scale * (mean_grad_x_star + resid.grad)
     grad_std = scale * resid.grad_std
     return VariableFit(
         fit=fit,
         std=std,
+        latent_std=latent_std,
         grad=grad,
         grad_std=grad_std,
         hyps=resid.hyps,

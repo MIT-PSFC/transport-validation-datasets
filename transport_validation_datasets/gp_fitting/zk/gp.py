@@ -111,8 +111,9 @@ class ProfileFit:
     Attributes:
         fit: (n_x,) posterior mean, clipped at 0.
         std: (n_x,) predictive std, the latent std and the interpolated channel errors in quadrature.
+        latent_std: (n_x,) latent std, the uncertainty of the posterior mean alone.
         grad: (n_x,) posterior derivative d/drho, 0 where fit is clipped.
-        grad_std: (n_x,) latent derivative std.
+        grad_std: (n_x,) latent derivative std, 0 where fit is clipped.
         hyps: Fitted [var, l1, l2, lw].
         capped: The Adam ascent of the fitted hyperparameters stopped at OPTIMIZER_MAXITER
             before a step changed the LML by less than OPTIMIZER_LML_TOLERANCE.
@@ -120,6 +121,7 @@ class ProfileFit:
 
     fit: np.ndarray
     std: np.ndarray
+    latent_std: np.ndarray
     grad: np.ndarray
     grad_std: np.ndarray
     hyps: np.ndarray
@@ -386,23 +388,37 @@ def fit_profile(
     # so it is clipped at 0 (the band reads as truncated there too)
     mean = np.asarray(gp.get_gp_mean(), dtype=float).ravel()[:n_out]
     fit = np.maximum(mean, 0.0)
+    # The latent variances can come out a round-off below 0 where a hard anchor pins the fit,
+    # as the slope at the axis, so they are clipped at 0 before the square root
+    latent_covariance_eval = gp.get_gp_variance(noise_flag=False)
+    latent_covariance = np.asarray(latent_covariance_eval, dtype=float)
+    latent_variance = np.diagonal(latent_covariance)[:n_out]
+    latent_variance_clipped = np.maximum(latent_variance, 0.0)
+    latent_std = np.sqrt(latent_variance_clipped)
     # Predictive std: the latent std and the channel errors (interpolated in rho, flat past the ends) in quadrature,
     # since the latent band alone is too tight under few, high-error channels,
     # and mkgp's own noise term is one RMS over every error (3-10x the C-Mod edge Te errors).
     # The derivative std stays latent, the gradient is never observed.
     order = np.argsort(data_X)
     noise = np.interp(x_out, data_X[order], err_y[order])
-    latent_std_eval = gp.get_gp_std(noise_flag=False)
-    latent_std = np.asarray(latent_std_eval, dtype=float).ravel()[:n_out]
     std = np.sqrt(latent_std**2 + noise**2)
-    # The gradient of the clipped profile, 0 wherever the clip holds the mean at 0.
+    # The gradient of the clipped profile, 0 wherever the clip holds the mean at 0, and its std with it.
     # The unclipped mean climbs back up from its dip to the anchors,
     # and that rise would otherwise show as a positive gradient under a flat zero profile.
     grad_mean = np.asarray(gp.get_gp_drv_mean(), dtype=float).ravel()[:n_out]
     grad = np.where(mean > 0.0, grad_mean, 0.0)
-    grad_std = np.asarray(gp.get_gp_drv_std(noise_flag=False), dtype=float).ravel()[
-        :n_out
-    ]
+    grad_covariance_eval = gp.get_gp_drv_variance(noise_flag=False)
+    grad_covariance = np.asarray(grad_covariance_eval, dtype=float)
+    grad_variance = np.diagonal(grad_covariance)[:n_out]
+    grad_variance_clipped = np.maximum(grad_variance, 0.0)
+    grad_std_latent = np.sqrt(grad_variance_clipped)
+    grad_std = np.where(mean > 0.0, grad_std_latent, 0.0)
     return ProfileFit(
-        fit=fit, std=std, grad=grad, grad_std=grad_std, hyps=hyps_out, capped=capped
+        fit=fit,
+        std=std,
+        latent_std=latent_std,
+        grad=grad,
+        grad_std=grad_std,
+        hyps=hyps_out,
+        capped=capped,
     )

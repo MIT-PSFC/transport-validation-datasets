@@ -71,6 +71,7 @@ class VariableFit:
     Attributes:
         fit: (n_x,) fitted profile.
         std: (n_x,) predictive std.
+        latent_std: (n_x,) latent std, the uncertainty of the fitted profile alone.
         grad: (n_x,) posterior derivative d/drho.
         grad_std: (n_x,) latent derivative std.
         hyps: Method-specific hyperparameter diagnostics, or None.
@@ -81,6 +82,7 @@ class VariableFit:
 
     fit: np.ndarray | None
     std: np.ndarray | None
+    latent_std: np.ndarray | None
     grad: np.ndarray | None
     grad_std: np.ndarray | None
     hyps: np.ndarray | None
@@ -153,6 +155,7 @@ def map_slices(
             if vf.fit is not None:
                 getattr(so, f"{var}_fit")[result.i_time, :] = vf.fit
                 getattr(so, f"{var}_std")[result.i_time, :] = vf.std
+                getattr(so, f"{var}_latent_std")[result.i_time, :] = vf.latent_std
                 getattr(so, f"{var}_grad")[result.i_time, :] = vf.grad
                 getattr(so, f"{var}_grad_std")[result.i_time, :] = vf.grad_std
             if vf.hyps is not None:

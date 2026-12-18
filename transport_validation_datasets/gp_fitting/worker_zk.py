@@ -87,7 +87,13 @@ def _no_fit(status: int) -> VariableFit:
         VariableFit with every array None.
     """
     return VariableFit(
-        fit=None, std=None, grad=None, grad_std=None, hyps=None, status=status
+        fit=None,
+        std=None,
+        latent_std=None,
+        grad=None,
+        grad_std=None,
+        hyps=None,
+        status=status,
     )
 
 
@@ -127,12 +133,13 @@ def _attempt_fit(
     )
     if pf is None:
         return None
-    arrays = (pf.fit, pf.std, pf.grad, pf.grad_std)
+    arrays = (pf.fit, pf.std, pf.latent_std, pf.grad, pf.grad_std)
     if not all(np.isfinite(array).all() for array in arrays):
         return None
     return VariableFit(
         fit=pf.fit * scale,
         std=pf.std * scale,
+        latent_std=pf.latent_std * scale,
         grad=pf.grad * scale,
         grad_std=pf.grad_std * scale,
         hyps=pf.hyps,

@@ -183,8 +183,11 @@ class FitBatch:
 class ShotFitOutput:
     """GP-fitted profiles for one shot.
 
-    The fit/std/grad/grad_std arrays are (n_t, n_x), row-aligned with the
-    input slices. A slice that was not fit is an all-NaN row.
+    The fit/std/latent_std/grad/grad_std arrays are (n_t, n_x),
+    row-aligned with the input slices.
+    A slice that was not fit is an all-NaN row.
+    std is the predictive std, the uncertainty of a new measurement,
+    and latent_std the uncertainty of the fitted profile alone.
     The gradients are the GP posterior derivative d/drho_tor_norm (mean and latent std)
     in the profile's units per unit rho_tor_norm.
     The status arrays are (n_t,) int8 STATUS_* codes.
@@ -197,10 +200,12 @@ class ShotFitOutput:
 
     te_fit: np.ndarray
     te_std: np.ndarray
+    te_latent_std: np.ndarray
     te_grad: np.ndarray
     te_grad_std: np.ndarray
     ne_fit: np.ndarray
     ne_std: np.ndarray
+    ne_latent_std: np.ndarray
     ne_grad: np.ndarray
     ne_grad_std: np.ndarray
     te_status: np.ndarray
@@ -226,10 +231,12 @@ class ShotFitOutput:
         return cls(
             te_fit=np.full((n_t, n_x), np.nan),
             te_std=np.full((n_t, n_x), np.nan),
+            te_latent_std=np.full((n_t, n_x), np.nan),
             te_grad=np.full((n_t, n_x), np.nan),
             te_grad_std=np.full((n_t, n_x), np.nan),
             ne_fit=np.full((n_t, n_x), np.nan),
             ne_std=np.full((n_t, n_x), np.nan),
+            ne_latent_std=np.full((n_t, n_x), np.nan),
             ne_grad=np.full((n_t, n_x), np.nan),
             ne_grad_std=np.full((n_t, n_x), np.nan),
             te_status=np.full(n_t, STATUS_SKIPPED, dtype=np.int8),
@@ -485,7 +492,7 @@ def pack_fit_results(
     for shot, so in outputs.items():
         arrays[f"{shot}:time"] = np.asarray(so.time, dtype=np.float32)
         for var in FIT_VARIABLES:
-            for name in ("fit", "std", "grad", "grad_std"):
+            for name in ("fit", "std", "latent_std", "grad", "grad_std"):
                 arrays[f"{shot}:{var}_{name}"] = np.asarray(
                     getattr(so, f"{var}_{name}"), dtype=np.float32
                 )
@@ -516,7 +523,14 @@ def unpack_fit_results(path: Path | str) -> dict[int, ShotFitOutput]:
         for shot in data["shots"].tolist():
             kwargs = {"time": data[f"{shot}:time"]}
             for var in FIT_VARIABLES:
-                for name in ("fit", "std", "grad", "grad_std", "status"):
+                for name in (
+                    "fit",
+                    "std",
+                    "latent_std",
+                    "grad",
+                    "grad_std",
+                    "status",
+                ):
                     kwargs[f"{var}_{name}"] = data[f"{shot}:{var}_{name}"]
                 for name in ("hyps", "capped"):
                     key = f"{shot}:{var}_{name}"

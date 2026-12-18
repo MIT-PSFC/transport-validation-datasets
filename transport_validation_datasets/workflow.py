@@ -1843,7 +1843,16 @@ class DataWorkflow(ABC):
         ):
             for suffix, out_suffix, extra in (
                 ("fit", "", ""),
-                ("std", "_error", "1-sigma predictive uncertainty of the "),
+                (
+                    "std",
+                    "_error",
+                    "1-sigma predictive uncertainty (the uncertainty of a new measurement) of the ",
+                ),
+                (
+                    "latent_std",
+                    "_latent_error",
+                    "1-sigma latent uncertainty (the uncertainty of the profile alone) of the ",
+                ),
                 ("grad", "_gradient", "d/drho_tor_norm gradient of the "),
                 (
                     "grad_std",
@@ -1853,7 +1862,7 @@ class DataWorkflow(ABC):
             ):
                 grad_unit = (
                     unit
-                    if suffix in ("fit", "std")
+                    if suffix in ("fit", "std", "latent_std")
                     else f"{unit} per unit rho_tor_norm"
                 )
                 fit_rows = getattr(so, f"{var}_{suffix}")

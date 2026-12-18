@@ -102,12 +102,19 @@ so they change exactly where `fresh_equilibrium` is 1.
 | 0D | ip, b0, energy_mhd, beta_tor_norm, volume, n_e_line_average, minor_radius, geometric_axis_r, elongation, triangularity_upper/lower, power_ohm/radiated/nbi/ic/lh/ec | (shot, time_idx) |
 | Time | time, fresh_profile, fresh_equilibrium | (shot, time_idx) |
 | Per shot | r0, cocos, and on DIII-D ida_file | (shot) |
-| Fitted profiles | t_e, n_e, their _error, _gradient, _gradient_error, _fit_status | (shot, time_idx, rho_tor_norm) |
+| Fitted profiles | t_e, n_e, their _error, _latent_error, _gradient, _gradient_error, _fit_status | (shot, time_idx, rho_tor_norm) |
 | Equilibrium | the full GEQDSK block: psirz, fpol, pres, ffprime, pprime, qpsi, rbdry, zbdry, rlim, zlim, rmagx, zmagx, simagx, sibdry, bcentr, current, rcentr, rleft, rdim, zmid, zdim | (shot, time_idx, grid) |
 | Raw Thomson channels (internal store only) | ts_channel_r, ts_channel_z, ts_channel_t_e, ts_channel_n_e, their _error | (shot, time_idx, ts_channel) |
 | IDA points, DIII-D (internal store only) | ida_psi_n, ida_t_e, ida_n_e, their _error | (shot, time_idx, ida_point) |
 
 The profiles are fit on rho_tor_norm from 0 to 1.6, so every fit anchor is on the fit grid and in the fit plots.
+Each profile has two errors.
+`_error` is the predictive uncertainty, the uncertainty of a new measurement:
+in the zk fits the latent std and the channel errors interpolated in rho, in quadrature.
+`_latent_error` is the uncertainty of the fitted profile alone.
+IDA gives one posterior interval for its profile, stored as both.
+In the zk fits the gradient error is latent,
+and where a fit is clipped at 0 its gradient and gradient error are 0.
 The fit files, the stores, and the IMAS export keep profiles out to rho_tor_norm 1.1.
 
 The heating powers are the launched powers (IMAS `power_launched_*`), not the absorbed ones.
