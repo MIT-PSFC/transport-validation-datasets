@@ -209,11 +209,16 @@ class D3DSettings(DeviceSettings):
         max_ida_lookahead: Longest time an IDA fit window may reach past its slice time [s],
             a slice reaching further is dropped at the read (ida_dataset).
             The slices keep their window-center times, so a stored IDA profile uses data up to this long after its time.
+        max_ida_core_te: Highest Te an IDA slice may hold at its innermost psi_N point [eV],
+            a hotter slice is dropped at the read (ida_dataset).
+            The IDA slices with small core errors stay under about 16 keV,
+            while nearly every slice above 20 keV has a core error of +-10 keV, likely broken.
     """
 
     runtag: str = "DISPY"
     ida_databases: list = field(default_factory=lambda: list(DEFAULT_IDA_DATABASES))
     max_ida_lookahead: float = 0.030
+    max_ida_core_te: float = 20e3
 
 
 class D3DDataWorkflow(DataWorkflow):
@@ -311,16 +316,23 @@ class D3DDataWorkflow(DataWorkflow):
             logger.warning(f"Shot {shot}: no IDA file in any database, skipped")
             return None
         try:
-            ds_ida_native = ida_dataset(ida_path, shot, self.settings.max_ida_lookahead)
+            ds_ida_native = ida_dataset(
+                ida_path,
+                shot,
+                self.settings.max_ida_lookahead,
+                self.settings.max_ida_core_te,
+            )
         except (OSError, KeyError, ValueError) as error:
             # xarray raises ValueError when no backend can open the file
             self.record_failed_shot(shot, f"IDA file {ida_path} unreadable: {error!r}")
             return None
         if ds_ida_native.sizes["idx"] == 0:
             max_lookahead_ms = self.settings.max_ida_lookahead * 1e3
+            max_core_te_keV = self.settings.max_ida_core_te / 1e3
             self.record_failed_shot(
                 shot,
-                f"No IDA slice left after dropping those whose fit window ends over {max_lookahead_ms:g} ms after the slice time.",
+                f"No IDA slice left after dropping those whose fit window ends over {max_lookahead_ms:g} ms after the slice time "
+                f"or whose core Te is over {max_core_te_keV:g} keV.",
             )
             return None
         database = get_database(Tokamak.D3D)

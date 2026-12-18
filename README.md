@@ -322,6 +322,8 @@ Before those, each device screens its TS channels in `prepare_fit_input`:
 - DIII-D drops the IDA points whose value or error is not finite and positive
   and the IDA slices left without a usable Te or ne point (`_screened_ida_rows`).
   A point with a large error is kept.
+  The read (`ida_dataset`) has already dropped the slices
+  whose Te at the innermost psi_N point is over `max_ida_core_te` (20 keV).
 
 The fit plots color the C-Mod core and edge arrays, the MAST inboard and outboard branches
 and the TCV branches below and above the axis, and mark the dropped C-Mod Te in red.
@@ -570,7 +572,8 @@ The defaults are the PSFC NFS paths, and only shots with both are built.
 The `[d3d]` table takes `runtag`, the code_rundb runtag of the EFIT runs every EFIT signal comes from
 (`"DISPY"`, the 1 kHz disruption-efit, a shot without one is skipped),
 `ida_databases`, the IDA databases in priority order (`DEFAULT_IDA_DATABASES` in `machine/d3d/d3d_dataset.py`),
-and `max_ida_lookahead`, the longest time an IDA fit window may reach past its slice time (0.030 s).
+`max_ida_lookahead`, the longest time an IDA fit window may reach past its slice time (0.030 s),
+and `max_ida_core_te`, the highest Te an IDA slice may hold at its innermost psi_N point (20e3 eV).
 Each database is a `pattern` with `{shot}` and optional `*` wildcards,
 and an optional `shotlist` file in `machine/d3d`, which limits the database to the shots on it.
 The defaults limit TMDB_V1c, TMDB_V1a, and TokaMaker_database to the HBP shotlist (`HBP_shotlist_2013_2025`, 1,396 shots up to 204996),

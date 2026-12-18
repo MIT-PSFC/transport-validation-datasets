@@ -371,18 +371,24 @@ def test_heating_powers_zero_outside_their_records():
     assert (powers["p_helicon"] == 0.0).all()
 
 
-def test_ida_file_read_in_seconds_with_its_points_per_slice_and_late_windows_dropped(
+def test_ida_file_read_in_seconds_with_late_windows_and_hot_cores_dropped(
     tmp_path,
 ):
     """Slices are sorted and in seconds, the psi_N points repeat per slice, the errors ride along,
     a slice whose fit window ends over the limit after it is dropped,
-    and one ending at the limit or without a window end is kept."""
-    psi_n = np.linspace(0.0, 1.1, 12)
-    time_ms = np.array([300.0, 100.0, 200.0])
-    # Window ends [s]: exactly the 30 ms limit past the slice, 35 ms past it, and none
-    time_window_end = np.array([0.330, 0.135, np.nan])
-    te = np.tile(np.linspace(2000.0, 10.0, psi_n.size), (time_ms.size, 1))
+    one ending at the limit or without a window end is kept,
+    and a slice whose Te at the innermost point is over the limit is dropped,
+    whatever its outer points read."""
+    # The innermost point is last, as nothing in the read assumes an order
+    psi_n = np.linspace(1.1, 0.0, 12)
+    time_ms = np.array([300.0, 100.0, 200.0, 400.0, 500.0])
+    # Window ends [s]: exactly the 30 ms limit past the slice, 35 ms past it, none, and two within it
+    time_window_end = np.array([0.330, 0.135, np.nan, 0.410, 0.510])
+    te = np.tile(np.linspace(10.0, 2000.0, psi_n.size), (time_ms.size, 1))
     te[0] *= 2.0
+    # 400 ms: 25 keV at the innermost point. 500 ms: 25 keV at the outermost point and an ordinary core
+    te[3, -1] = 25e3
+    te[4, 0] = 25e3
     ida_file = xr.Dataset(
         {
             "T_e": (("time", "psi_n"), te),
@@ -396,9 +402,9 @@ def test_ida_file_read_in_seconds_with_its_points_per_slice_and_late_windows_dro
     path = tmp_path / "IDA_199051_.cdf"
     ida_file.to_netcdf(path)
 
-    ds = ida_dataset(path, 199051, max_lookahead=0.030)
+    ds = ida_dataset(path, 199051, max_lookahead=0.030, max_core_te=20e3)
 
-    np.testing.assert_allclose(ds["time"].values, [0.2, 0.3])
+    np.testing.assert_allclose(ds["time"].values, [0.2, 0.3, 0.5])
     assert ds["ida_psi_n"].dims == ("idx", "ida_point")
     np.testing.assert_allclose(ds["ida_psi_n"].values[1], psi_n)
     np.testing.assert_allclose(ds["ida_t_e"].values[1], te[0])
@@ -430,7 +436,7 @@ def test_ida_quantile_file_read_as_map_with_half_interval_error(tmp_path):
     path = tmp_path / "IDA_199051_.cdf"
     ida_file.to_netcdf(path)
 
-    ds = ida_dataset(path, 199051, max_lookahead=0.030)
+    ds = ida_dataset(path, 199051, max_lookahead=0.030, max_core_te=20e3)
 
     np.testing.assert_allclose(ds["ida_t_e"].values, te_map)
     np.testing.assert_allclose(ds["ida_t_e_error"].values, 0.2 * te_map)

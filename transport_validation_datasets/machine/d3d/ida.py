@@ -167,7 +167,9 @@ def find_ida_shots(databases: list[IdaDatabase]) -> list[int]:
     return sorted(shots)
 
 
-def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
+def ida_dataset(
+    path: Path, shot: int, max_lookahead: float, max_core_te: float
+) -> xr.Dataset:
     """Read one IDA file's slices as unprocessed readings, ready for snap_to_grid.
 
     Each IDA slice is the MAP profile of the GP fit of Te and ne on the psi_N points of IDA,
@@ -178,6 +180,7 @@ def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
     Each fit uses the data of a window centered on its slice time, from time_win_start to time_win_end [s].
     A slice whose window ends more than max_lookahead after its time is dropped.
     A file or slice without a window end is kept, since IDA-lite fits a 20 ms window by default.
+    A slice whose Te at the innermost psi_N point is above max_core_te is dropped.
     Only the variables used here are read from the file.
     A file that cannot be opened raises OSError or ValueError,
     one without a variable of either format KeyError.
@@ -186,6 +189,7 @@ def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
         path: The IDA file.
         shot: Shot number.
         max_lookahead: Longest time a fit window may reach past its slice time [s].
+        max_core_te: Highest Te a slice may hold at the innermost psi_N point [eV].
 
     Returns:
         ida_psi_n, ida_t_e [eV], ida_n_e [m^-3] and their _error on ("idx", "ida_point"),
@@ -217,6 +221,19 @@ def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
                 f"whose fit window ends over {max_lookahead_ms:g} ms after the slice"
             )
         ida = ida.isel(time=~mask_lookahead_over)
+    psi_n_values = ida["psi_n"].values
+    index_core = np.nanargmin(psi_n_values)
+    te_core = ida["T_e"].isel(psi_n=index_core).values
+    with np.errstate(invalid="ignore"):
+        mask_core_te_over = te_core > max_core_te
+    n_core_over = np.count_nonzero(mask_core_te_over)
+    if n_core_over:
+        max_core_te_keV = max_core_te / 1e3
+        logger.info(
+            f"Shot {shot}: dropped {n_core_over} of {te_core.size} IDA slices "
+            f"whose core Te is over {max_core_te_keV:g} keV"
+        )
+    ida = ida.isel(time=~mask_core_te_over)
     ida_time = ida["time"].values / 1e3
     psi_n_points = np.asarray(ida["psi_n"].values, dtype=float)
     psi_n_rows = np.tile(psi_n_points, (ida_time.size, 1))
