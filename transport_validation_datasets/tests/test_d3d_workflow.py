@@ -43,7 +43,9 @@ IDA_DIR = Path("/fusion/projects/results/ida-results/HBP_database")
 
 def test_ida_databases_priority_wildcards_shotlists_and_union(tmp_path):
     """The first database with a file wins, wildcards match VVUQ-style names, a database with a shotlist
-    serves only its shots, and the default shotlist is the union of what every database serves."""
+    serves only its shots, and the default shotlist is the union of what every database serves.
+    Of several files of a shot in one database the one with the most time slices wins,
+    and an unreadable one never does."""
     primary = tmp_path / "primary"
     fallback = tmp_path / "fallback"
     wild = tmp_path / "wild"
@@ -67,14 +69,21 @@ def test_ida_databases_priority_wildcards_shotlists_and_union(tmp_path):
     ]
     for path in files:
         path.touch()
+    # Window files of shot 7, the first by name unreadable and the second with fewer slices
+    (wild / "IDA_7_0.5_1.0_.cdf").touch()
+    for name, n_slices in (("IDA_7_1.0_2.0_.cdf", 2), ("IDA_7_3.0_4.0_.cdf", 3)):
+        slice_times = np.arange(n_slices, dtype=float)
+        window_file = xr.Dataset(coords={"time": slice_times})
+        window_file.to_netcdf(wild / name)
 
+    assert find_ida_path(7, databases) == wild / "IDA_7_3.0_4.0_.cdf"
     assert find_ida_path(2, databases) == primary / "IDA_2_.cdf"
     assert find_ida_path(1, databases) == fallback / "ida1.nc"
     assert find_ida_path(3, databases) is None
     assert find_ida_path(4, databases) == wild / "IDA_4_0.2_4.0_.cdf"
     assert find_ida_path(5, databases) == general / "IDA_5_.cdf"
     assert find_ida_path(6, databases) is None
-    assert find_ida_shots(databases) == [1, 2, 4, 5]
+    assert find_ida_shots(databases) == [1, 2, 4, 5, 7]
 
 
 class _StubDatabase:
@@ -395,6 +404,38 @@ def test_ida_file_read_in_seconds_with_its_points_per_slice_and_late_windows_dro
     np.testing.assert_allclose(ds["ida_t_e"].values[1], te[0])
     np.testing.assert_allclose(ds["ida_t_e_error"].values[1], 0.1 * te[0])
     assert (ds["shot"].values == 199051).all()
+
+
+def test_ida_quantile_file_read_as_map_with_half_interval_error(tmp_path):
+    """A quantile-format file gives its MAP profile, not the median, and the mean of the two quantile distances."""
+    psi_n = np.linspace(0.0, 1.1, 12)
+    time_ms = np.array([100.0, 200.0])
+    shape = (time_ms.size, psi_n.size)
+    te_profile = np.linspace(2000.0, 10.0, psi_n.size)
+    te_map = np.tile(te_profile, (time_ms.size, 1))
+    ne_map = np.full(shape, 5e19)
+    ida_file = xr.Dataset(
+        {
+            "T_e": (("time", "psi_n"), te_map),
+            "T_e_med": (("time", "psi_n"), 1.1 * te_map),
+            "T_e_err_low": (("time", "psi_n"), 0.1 * te_map),
+            "T_e_err_up": (("time", "psi_n"), 0.3 * te_map),
+            "n_e": (("time", "psi_n"), ne_map),
+            "n_e_med": (("time", "psi_n"), 0.9 * ne_map),
+            "n_e_err_low": (("time", "psi_n"), np.full(shape, 1e18)),
+            "n_e_err_up": (("time", "psi_n"), np.full(shape, 3e18)),
+        },
+        coords={"time": time_ms, "psi_n": psi_n},
+    )
+    path = tmp_path / "IDA_199051_.cdf"
+    ida_file.to_netcdf(path)
+
+    ds = ida_dataset(path, 199051, max_lookahead=0.030)
+
+    np.testing.assert_allclose(ds["ida_t_e"].values, te_map)
+    np.testing.assert_allclose(ds["ida_t_e_error"].values, 0.2 * te_map)
+    np.testing.assert_allclose(ds["ida_n_e"].values, ne_map)
+    np.testing.assert_allclose(ds["ida_n_e_error"].values, 2e18)
 
 
 # IDA slice times on the grid [s]: the second has a zero ne and a zero Te error at single points,

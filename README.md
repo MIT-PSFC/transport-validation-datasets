@@ -34,7 +34,7 @@ and as it filtered the shot, under the same names without `pull_`.
 The stores merge those over every shot they hold
 (a key the shots disagree on becomes a JSON list of its values),
 all but `source_retrieval_time`, which differs between shots by nature,
-and `cocos` and `r0`, which the stores carry as per-shot variables.
+and `cocos`, `r0`, and the device `per_shot_attrs` (DIII-D `ida_file`), which the stores carry as per-shot variables.
 They add the build (`build_time`, `build_host`),
 this package as it stacked the store (the same names with `build_` in front),
 the run (`dataset_name`, `fit_method`, `fit_mode`, `sol_extension`, `rho_tor_norm_definition`, `time_definition`),
@@ -101,7 +101,7 @@ so they change exactly where `fresh_equilibrium` is 1.
 | ------ | ------ | ------ |
 | 0D | ip, b0, energy_mhd, beta_tor_norm, volume, n_e_line_average, minor_radius, geometric_axis_r, elongation, triangularity_upper/lower, power_ohm/radiated/nbi/ic/lh/ec | (shot, time_idx) |
 | Time | time, fresh_profile, fresh_equilibrium | (shot, time_idx) |
-| Per shot | r0, cocos | (shot) |
+| Per shot | r0, cocos, and on DIII-D ida_file | (shot) |
 | Fitted profiles | t_e, n_e, their _error, _gradient, _gradient_error, _fit_status | (shot, time_idx, rho_tor_norm) |
 | Equilibrium | the full GEQDSK block: psirz, fpol, pres, ffprime, pprime, qpsi, rbdry, zbdry, rlim, zlim, rmagx, zmagx, simagx, sibdry, bcentr, current, rcentr, rleft, rdim, zmid, zdim | (shot, time_idx, grid) |
 | Raw Thomson channels (internal store only) | ts_channel_r, ts_channel_z, ts_channel_t_e, ts_channel_n_e, their _error | (shot, time_idx, ts_channel) |
@@ -390,6 +390,13 @@ indicating a large change in the Thomson density calibration.
   IDA gives no point covariance, so its gradient error is a stand-in, 10 percent of |gradient| with a floor of
   0.1 keV and 0.05e20 m^-3 per unit rho_tor_norm (`worker_ida.GRADIENT_ERROR_FRACTION`, `GRADIENT_ERROR_FLOOR`),
   the proportion the GP fits of the other devices show at mid radius.
+- **DIII-D IDA file formats.** The older IDA-lite files hold the MAP profile and the standard deviation of the posterior samples (`T_e_err`).
+  The newer ones hold the MAP profile, the posterior median (`T_e_med`),
+  and the distances from the median to the 15.87 and 84.13 percent quantiles (`T_e_err_low`, `T_e_err_up`), and no samples.
+  Both are read as the MAP profile.
+  The newer error is the mean of the two distances, half the 68 percent interval (`ida._ida_errors`),
+  the symmetric error IDA-lite also pairs with the MAP.
+  The same holds for ne.
 
 # Running
 
@@ -562,10 +569,14 @@ The defaults are the PSFC NFS paths, and only shots with both are built.
 
 The `[d3d]` table takes `runtag`, the code_rundb runtag of the EFIT runs every EFIT signal comes from
 (`"DISPY"`, the 1 kHz disruption-efit, a shot without one is skipped),
-and `ida_databases`, the IDA databases in priority order (`DEFAULT_IDA_DATABASES` in `machine/d3d/d3d_dataset.py`).
-Each is a `pattern` with `{shot}` and optional `*` wildcards,
+`ida_databases`, the IDA databases in priority order (`DEFAULT_IDA_DATABASES` in `machine/d3d/d3d_dataset.py`),
+and `max_ida_lookahead`, the longest time an IDA fit window may reach past its slice time (0.030 s).
+Each database is a `pattern` with `{shot}` and optional `*` wildcards,
 and an optional `shotlist` file in `machine/d3d`, which limits the database to the shots on it.
+The defaults limit TMDB_V1c, TMDB_V1a, and TokaMaker_database to the HBP shotlist (`HBP_shotlist_2013_2025`, 1,396 shots up to 204996),
+so their later shots are read only by a config that lists them without it.
 A shot is read from the first database that has a file for it, and the default shotlist is the union.
+Of several files of a shot in one database, each fit over a window of the shot, the one with the most time slices is read.
 
 ```toml
 [d3d]
@@ -574,6 +585,21 @@ ida_databases = [
     { pattern = "/fusion/projects/results/ida-results/HBP_database/IDA_{shot}_.cdf" },
     { pattern = "/fusion/projects/results/ida-results/TMDB_V1c/Output/IDA_{shot}_.cdf", shotlist = "HBP_shotlist_2013_2025" },
 ]
+```
+
+A shot with IDA files in several folders can be built from each folder and the best build kept (`machine/d3d/ida_selection.py`).
+Each folder is built up to its internal store in a `data_assembly_dir` of its own, with that folder as its only database,
+since builds in one directory share their stage files.
+`link_selected_builds` keeps for each shot the build whose store holds the most fresh profiles,
+then the older file format, then the earlier build in the order given.
+It links the unprocessed and fit files of that build into the final `data_assembly_dir`,
+and lists every candidate in `ida_build_selection.csv` there.
+The stack stage then runs in the final directory with the settings of the folder builds,
+and the store names the IDA file of each shot (`ida_file`).
+
+```bash
+uv run python -m transport_validation_datasets.machine.d3d.ida_selection /path/to/final_dir /path/to/folder_build_1 /path/to/folder_build_2
+uv run python -m transport_validation_datasets.cli d3d /path/to/final_dir --stage stack --config d3d_final.toml
 ```
 
 # Shotlists and time windows

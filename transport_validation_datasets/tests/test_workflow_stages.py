@@ -242,6 +242,19 @@ class DummyWorkflow(DataWorkflow):
         )
 
 
+# Shot 2 has the longer name, which a fixed-width string sized by shot 1 could not hold
+SOURCE_FILES = {1: "/ida/IDA_1_.cdf", 2: "/ida/window_folder/IDA_2_1.0_2.0_.cdf"}
+
+
+class _SourceFileWorkflow(DummyWorkflow):
+    per_shot_attrs = ("source_file",)
+
+    def get_source_dataset(self, shot: int) -> xr.Dataset | None:
+        ds = super().get_source_dataset(shot)
+        ds.attrs["source_file"] = SOURCE_FILES[shot]
+        return ds
+
+
 def make_workflow(tmp_path, shots=None, windows=None, **kwargs) -> DummyWorkflow:
     shotlist_file = None
     if windows is not None:
@@ -774,6 +787,20 @@ class TestStackInternalDataset:
             # The synthetic source reconstructs at every grid time
             fresh_equilibrium = store["fresh_equilibrium"].values[i, : times.size]
             assert (fresh_equilibrium == 1).all()
+
+    def test_per_shot_attrs_stored_as_variables_not_merged(self, tmp_path):
+        workflow = _SourceFileWorkflow(
+            data_assembly_dir=tmp_path,
+            shotlist_file=None,
+            fit_method="linear",
+            ds_name="dummy",
+        )
+
+        store = run_all(workflow)
+
+        stored_files = [str(value) for value in store["source_file"].values]
+        assert stored_files == [SOURCE_FILES[1], SOURCE_FILES[2]]
+        assert "source_file" not in store.attrs
 
     def test_windowed_store_holds_stop_at_edges(self, tmp_path):
         windows = {1: [(0.1, 0.2), (0.24, 0.289)], 2: [(0.05, 0.1)]}

@@ -153,6 +153,12 @@ FLAT_TE_EDGE_RATIO = 0.4
 # In the internal dataset, stripped from the published one by default
 RAW_TS_CHANNEL_SIGNALS = tuple(TS_CHANNEL_SIGNAL_ATTRS)
 
+# The stage directories inside a data_assembly_dir
+UNPROCESSED_DIR_NAME = "01_unprocessed"
+FIT_STAGING_DIR_NAME = "02_fit_staging"
+FIT_RESULTS_DIR_NAME = "03_fit_results"
+STORES_DIR_NAME = "04_datasets"
+
 
 @dataclass(frozen=True)
 class DeviceSettings:
@@ -404,6 +410,10 @@ class DataWorkflow(ABC):
     # now, not what the file said when it was pulled.
     signal_attrs: dict[str, dict] = {}
 
+    # String attributes of the unprocessed files that differ from shot to shot,
+    # stored as per-shot variables at the stack stage instead of merged into the store attributes
+    per_shot_attrs: tuple[str, ...] = ()
+
     # Errors of a source read worth retrying on the next run, such as a lost connection, only logged.
     # Any other error is recorded as a failed shot, so a bug drops a shot with its reason.
     # Every error by default, a device narrows it to the errors its source raises.
@@ -496,9 +506,11 @@ class DataWorkflow(ABC):
 
         self.max_num_shots = max_num_shots
         if max_num_shots is None:
-            self.stores_dir = self.data_assembly_dir / "04_datasets"
+            self.stores_dir = self.data_assembly_dir / STORES_DIR_NAME
         else:
-            self.stores_dir = self.data_assembly_dir / f"04_datasets_{max_num_shots}"
+            self.stores_dir = (
+                self.data_assembly_dir / f"{STORES_DIR_NAME}_{max_num_shots}"
+            )
         self.fit_method = fit_method
         self.cluster_config = cluster_config
         self.prepare_workers = (
@@ -516,16 +528,16 @@ class DataWorkflow(ABC):
             _check_anchors_on_grid(self.fit_anchors, self.fit_rho_tor_norm)
 
         # Set up subdirectories for unprocessed data, fit staging, and the datasets
-        self.unprocessed_data_dir = self.data_assembly_dir / "01_unprocessed"
+        self.unprocessed_data_dir = self.data_assembly_dir / UNPROCESSED_DIR_NAME
         self.rejected_shots_dir = self.unprocessed_data_dir / "rejected_shots"
         self.accepted_shots_dir = self.unprocessed_data_dir / "accepted_shots"
         self.failed_shots_dir = self.unprocessed_data_dir / "failed_shots"
         # The standardized source pulls before any filtering, so a filter change reruns without the source
         self.source_data_dir = self.unprocessed_data_dir / "source"
-        self.fit_staging_dir = self.data_assembly_dir / "02_fit_staging"
+        self.fit_staging_dir = self.data_assembly_dir / FIT_STAGING_DIR_NAME
         self.fit_batches_dir = self.fit_staging_dir / "batches"
         self.failed_fits_dir = self.fit_staging_dir / "failed_shots"
-        self.fit_results_dir = self.data_assembly_dir / "03_fit_results"
+        self.fit_results_dir = self.data_assembly_dir / FIT_RESULTS_DIR_NAME
         # One subdirectory per fitting method, so results of different methods
         # sit side by side rather than overwriting each other.
         self.fit_shots_dir = self.fit_results_dir / fit_method
@@ -2570,6 +2582,11 @@ class DataWorkflow(ABC):
         # The radius b0 is given at, per shot, from the unprocessed file's attribute
         r0 = np.array([ds_unprocessed.attrs["r0"]], dtype=np.float32)
         ds_stacked["r0"] = xr.DataArray(r0, dims=(EPISODE_DIM,))
+        for name in self.per_shot_attrs:
+            # Object dtype, which zarr stores as variable-length strings,
+            # a fixed-width string would refuse a longer value of a later shot
+            value = np.array([ds_unprocessed.attrs[name]], dtype=object)
+            ds_stacked[name] = xr.DataArray(value, dims=(EPISODE_DIM,))
         apply_signal_attrs(ds_stacked, self.signal_attrs)
         standardize_signal_attrs(ds_stacked)
 
@@ -2642,10 +2659,9 @@ class DataWorkflow(ABC):
         for shot in shots:
             with xr.open_dataset(self.unprocessed_data_dir / f"{shot}.nc") as ds_file:
                 per_shot.append(dict(ds_file.attrs))
-        # cocos and r0 are per shot, the store carries them as variables
-        attrs.update(
-            merge_shot_attrs(per_shot, exclude=(*SOURCE_VOLATILE_KEYS, "cocos", "r0"))
-        )
+        # cocos, r0, and per_shot_attrs are per shot, the store carries them as variables
+        excluded_keys = (*SOURCE_VOLATILE_KEYS, "cocos", "r0", *self.per_shot_attrs)
+        attrs.update(merge_shot_attrs(per_shot, exclude=excluded_keys))
         attrs.update(build_stamp())
         attrs.update(prefixed_build_provenance(BUILD_PREFIX))
         attrs.update(self._run_config_attrs())

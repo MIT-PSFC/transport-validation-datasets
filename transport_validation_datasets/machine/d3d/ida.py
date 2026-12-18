@@ -44,24 +44,33 @@ class IdaDatabase:
         return self.shots is None or shot in self.shots
 
     def path(self, shot: int) -> Path | None:
-        """The shot's file in this database.
+        """Find the file of a shot in this database.
+
+        A folder may hold several files of one shot, each fit over a window of the shot.
+        The file with the most time slices is taken, the first by name among equals.
 
         Args:
             shot: Shot number.
 
         Returns:
-            The first file matching the pattern, None when there is none or the database does not serve the shot.
+            The file, None when no file matches the pattern or the database does not serve the shot.
         """
         if not self.serves(shot):
             return None
         candidate_name = self.pattern.format(shot=shot)
         candidate = Path(candidate_name)
         matches = sorted(candidate.parent.glob(candidate.name))
-        if len(matches) > 1:
-            logger.warning(
-                f"Shot {shot}: {len(matches)} IDA files match {candidate}, using {matches[0]}"
-            )
-        return matches[0] if matches else None
+        if len(matches) <= 1:
+            return matches[0] if matches else None
+        slice_counts = [_time_slice_count(match) for match in matches]
+        # argmax keeps the first of equal counts, the first by name
+        index_most = np.argmax(slice_counts)
+        path_most = matches[index_most]
+        logger.warning(
+            f"Shot {shot}: {len(matches)} IDA files match {candidate}, "
+            f"using {path_most} with {slice_counts[index_most]} time slices"
+        )
+        return path_most
 
     def available_shots(self) -> set[int]:
         """Every shot this database has a file for and serves.
@@ -84,6 +93,25 @@ class IdaDatabase:
         if self.shots is not None:
             shots &= self.shots
         return shots
+
+
+def _time_slice_count(path: Path) -> int:
+    """Count the time slices of an IDA file from its header.
+
+    Args:
+        path: The IDA file.
+
+    Returns:
+        The size of its time dimension, -1 when the file cannot be opened,
+        so a readable file is always taken over it.
+    """
+    try:
+        with xr.open_dataset(path) as ida_file:
+            return ida_file.sizes.get("time", 0)
+    except (OSError, ValueError) as error:
+        # xarray raises ValueError when no backend can open the file
+        logger.warning(f"IDA file {path} cannot be opened: {error!r}")
+        return -1
 
 
 def ida_databases(entries: list[dict[str, str]]) -> list[IdaDatabase]:
@@ -142,13 +170,17 @@ def find_ida_shots(databases: list[IdaDatabase]) -> list[int]:
 def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
     """Read one IDA file's slices as unprocessed readings, ready for snap_to_grid.
 
-    Each IDA slice is the GP fit of Te and ne on the psi_N points of IDA, with its 1-sigma error.
+    Each IDA slice is the MAP profile of the GP fit of Te and ne on the psi_N points of IDA,
+    with its 1-sigma error (_ida_errors), in either file format.
     The psi_N points are static per file and only differ between databases,
     but they are repeated per slice so they place like the readings.
     Times are milliseconds in the file.
     Each fit uses the data of a window centered on its slice time, from time_win_start to time_win_end [s].
     A slice whose window ends more than max_lookahead after its time is dropped.
     A file or slice without a window end is kept, since IDA-lite fits a 20 ms window by default.
+    Only the variables used here are read from the file.
+    A file that cannot be opened raises OSError or ValueError,
+    one without a variable of either format KeyError.
 
     Args:
         path: The IDA file.
@@ -158,9 +190,18 @@ def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
     Returns:
         ida_psi_n, ida_t_e [eV], ida_n_e [m^-3] and their _error on ("idx", "ida_point"),
         with "time" [s] and "shot" coords.
+
+    Raises:
+        KeyError: If the file has no time or psi_n coordinate.
     """
     with xr.open_dataset(path) as ida_file:
-        ida = ida_file.load().sortby("time")
+        # A dimension without its coordinate would read as a 0, 1, 2, ... index
+        for name_coordinate in ("time", "psi_n"):
+            if name_coordinate not in ida_file.coords:
+                raise KeyError(f"{path} has no {name_coordinate} coordinate")
+        names_read = _ida_variable_names(ida_file)
+        ida_read = ida_file[names_read]
+        ida = ida_read.load().sortby("time")
     if "time_win_end" in ida:
         time_slice = ida["time"].values / 1e3
         time_window_end = ida["time_win_end"].values
@@ -182,12 +223,9 @@ def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
     data_vars = {"ida_psi_n": (("idx", "ida_point"), psi_n_rows)}
     for ida_name, reading_name in IDA_READINGS.items():
         readings = ida[ida_name].transpose("time", "psi_n").values
-        errors = ida[f"{ida_name}_err"].transpose("time", "psi_n").values
+        errors = _ida_errors(ida, ida_name)
         data_vars[reading_name] = (("idx", "ida_point"), readings.astype(float))
-        data_vars[f"{reading_name}_error"] = (
-            ("idx", "ida_point"),
-            errors.astype(float),
-        )
+        data_vars[f"{reading_name}_error"] = (("idx", "ida_point"), errors)
     return xr.Dataset(
         data_vars=data_vars,
         coords={
@@ -196,3 +234,66 @@ def ida_dataset(path: Path, shot: int, max_lookahead: float) -> xr.Dataset:
             "ida_point": np.arange(psi_n_points.size),
         },
     )
+
+
+def has_sample_std_errors(path: Path) -> bool:
+    """Check whether an IDA file has the older format, whose errors are the standard deviation of the posterior samples.
+
+    Args:
+        path: The IDA file.
+
+    Returns:
+        True when every variable of IDA_READINGS has its _err companion, False for the quantile format.
+    """
+    with xr.open_dataset(path) as ida_file:
+        return all(f"{ida_name}_err" in ida_file for ida_name in IDA_READINGS)
+
+
+def _ida_variable_names(ida_file: xr.Dataset) -> list[str]:
+    """List the variables of an IDA file that ida_dataset reads, for the format of the file.
+
+    Args:
+        ida_file: The opened IDA file, not loaded.
+
+    Returns:
+        The values and errors of IDA_READINGS, and time_win_end when the file has it.
+    """
+    names = []
+    for ida_name in IDA_READINGS:
+        names.append(ida_name)
+        if f"{ida_name}_err" in ida_file:
+            names.append(f"{ida_name}_err")
+        else:
+            names.extend([f"{ida_name}_err_low", f"{ida_name}_err_up"])
+    if "time_win_end" in ida_file:
+        names.append("time_win_end")
+    return names
+
+
+def _ida_errors(ida: xr.Dataset, ida_name: str) -> np.ndarray:
+    """Read the 1-sigma error of one IDA variable from either file format.
+
+    Both formats hold the MAP profile under ida_name.
+    The older format holds {ida_name}_err, the standard deviation of the posterior samples.
+    The quantile format holds {ida_name}_err_low and {ida_name}_err_up,
+    the distances from the posterior median to its 15.87 and 84.13 percent quantiles,
+    and stores no samples, so the error is their mean, half the 68 percent interval.
+    IDA-lite pairs the MAP with the same mean when it writes one symmetric error.
+
+    Args:
+        ida: The loaded IDA file.
+        ida_name: Variable name in the file (a key of IDA_READINGS).
+
+    Returns:
+        (n_slices, n_points) errors in the units of the variable.
+    """
+    name_std = f"{ida_name}_err"
+    if name_std in ida:
+        errors_std = ida[name_std].transpose("time", "psi_n").values
+        return errors_std.astype(float)
+    name_low = f"{ida_name}_err_low"
+    name_up = f"{ida_name}_err_up"
+    errors_low = ida[name_low].transpose("time", "psi_n").values.astype(float)
+    errors_up = ida[name_up].transpose("time", "psi_n").values.astype(float)
+    errors_half_interval = 0.5 * (errors_low + errors_up)
+    return errors_half_interval

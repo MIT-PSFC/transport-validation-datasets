@@ -122,6 +122,7 @@ SIGNAL_ATTRS = {
     "r0": {
         "description": "Reference major radius b0 is given at, the fixed 1.6955 m where EFIT quotes bcentr (rcentr)"
     },
+    "ida_file": {"description": "IDA file the profiles of the shot are read from"},
     "energy_mhd": {"description": "Stored energy from the 1 kHz DISPY EFIT (wmhd)"},
     "beta_tor_norm": {
         "description": (
@@ -220,6 +221,8 @@ class D3DDataWorkflow(DataWorkflow):
 
     settings_cls = D3DSettings
     signal_attrs = SIGNAL_ATTRS
+    # IDA folders differ in their IDA-lite settings, so the store names the file of every shot
+    per_shot_attrs = ("ida_file",)
     # The profiles are the GP fits IDA makes, carried onto the fit grid rather than refit
     fit_methods = ("ida",)
     prefit_profiles = True
@@ -289,6 +292,8 @@ class D3DDataWorkflow(DataWorkflow):
         The measured 0D signals are placed causally (signal_on_grid),
         while the EFIT scalars, the GEQDSK block and the IDA slices are snapped to the nearest grid time
         without interpolation.
+        The IDA file is read first, so a file that cannot be read or keeps no slice fails the shot
+        before any data server read, and is recorded, not retried.
         The DISPY EFIT tree of the shot is found once (dispy_efit_tree), and both retrievals read it.
         A hook that raised in either retrieval fails the shot with its error,
         since disruption-py would only leave NaN columns or no data,
@@ -304,6 +309,19 @@ class D3DDataWorkflow(DataWorkflow):
         if ida_path is None:
             # No failure note, so a database filled in later is searched on the next run
             logger.warning(f"Shot {shot}: no IDA file in any database, skipped")
+            return None
+        try:
+            ds_ida_native = ida_dataset(ida_path, shot, self.settings.max_ida_lookahead)
+        except (OSError, KeyError, ValueError) as error:
+            # xarray raises ValueError when no backend can open the file
+            self.record_failed_shot(shot, f"IDA file {ida_path} unreadable: {error!r}")
+            return None
+        if ds_ida_native.sizes["idx"] == 0:
+            max_lookahead_ms = self.settings.max_ida_lookahead * 1e3
+            self.record_failed_shot(
+                shot,
+                f"No IDA slice left after dropping those whose fit window ends over {max_lookahead_ms:g} ms after the slice time.",
+            )
             return None
         database = get_database(Tokamak.D3D)
         efit_tree = dispy_efit_tree(database, shot, self.settings.runtag)
@@ -324,14 +342,6 @@ class D3DDataWorkflow(DataWorkflow):
             return None
 
         timebase = ds_0d["time"].values
-        ds_ida_native = ida_dataset(ida_path, shot, self.settings.max_ida_lookahead)
-        if ds_ida_native.sizes["idx"] == 0:
-            max_lookahead_ms = self.settings.max_ida_lookahead * 1e3
-            self.record_failed_shot(
-                shot,
-                f"No IDA slice left after dropping those whose fit window ends over {max_lookahead_ms:g} ms after the slice time.",
-            )
-            return None
         ds_ida_snapped = snap_to_grid(ds_ida_native, timebase)
         ds_ida = ds_ida_snapped.set_index(idx=["shot", "time"]).unstack("idx")
         if not ds_ida["ida_t_e"].notnull().any():
@@ -356,7 +366,7 @@ class D3DDataWorkflow(DataWorkflow):
                 "r0": R0,
                 "efit_runtag": self.settings.runtag,
                 "efit_tree": efit_tree,
-                "ida_database": str(ida_path.parent),
+                "ida_file": str(ida_path),
             }
         )
         apply_signal_attrs(ds, SIGNAL_ATTRS)
