@@ -127,6 +127,11 @@ def _loo_standardized_residuals(
     judged against the same "pull to zero past the separatrix" constraint the real fit sees.
     Residuals are returned for the real data points only.
 
+    mkgp fits the hyperparameters to the values centered on their mean
+    and divided by their largest deviation from it, the anchors included.
+    The values and errors are put in those units first,
+    so the kernel amplitude and the prior mean match the fit the hyperparameters came from.
+
     Args:
         x: Channel rho positions.
         y: Channel values.
@@ -141,8 +146,14 @@ def _loo_standardized_residuals(
         is not positive definite.
     """
     xx = np.concatenate([x, value_anchors[:, 0]])
-    yy = np.concatenate([y, value_anchors[:, 1]])
-    ee = np.concatenate([err, value_anchors[:, 2]])
+    yy_raw = np.concatenate([y, value_anchors[:, 1]])
+    ee_raw = np.concatenate([err, value_anchors[:, 2]])
+    yy_mean = np.mean(yy_raw)
+    yy_scale = np.max(np.abs(yy_raw - yy_mean))
+    if yy_scale == 0.0:
+        yy_scale = 1.0
+    yy = (yy_raw - yy_mean) / yy_scale
+    ee = ee_raw / yy_scale
 
     kernel = build_kernel(pedestal_rho, hyperparams)
     try:
