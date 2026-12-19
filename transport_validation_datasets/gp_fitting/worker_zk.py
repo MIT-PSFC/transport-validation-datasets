@@ -148,23 +148,30 @@ def _attempt_fit(
     )
 
 
-def _fit_problems(y_out, x_star, x, y, err):
+def _fit_problems(y_out, x_star, cleaned):
     """Run the nonphysical-fit checks on one fitted slice.
+
+    The fit is judged against the channels it was fit to.
+    Channels dropped by the leave-one-out screen are left out,
+    so an outlier the fit rightly ignores cannot flag it.
 
     Args:
         y_out: Fitted profile in the data's own units.
         x_star: rho grid of the fit.
-        x: Channel rho positions (as fit, i.e. after any channel drop).
-        y: Channel values.
-        err: Channel errors.
+        cleaned: Result of clean_channels the fit was made from.
 
     Returns:
         (peak_rho, biased): the nonphysical peak location or None, and whether
-        the fit ignores its innermost channels (only checked when there is no
+        the fit ignores its innermost cleaned channels (only checked when there is no
         peak - a peak's repair comes first).
     """
-    peak = nonphysical_peak(y_out, x_star, x, y, err)
-    biased = peak is None and fit_ignores_data(x, y, err, x_star, y_out)
+    x_cleaned, y_cleaned_scaled, err_cleaned_scaled, scale, _ = cleaned
+    y_cleaned = y_cleaned_scaled * scale
+    err_cleaned = err_cleaned_scaled * scale
+    peak = nonphysical_peak(y_out, x_star, x_cleaned, y_cleaned, err_cleaned)
+    biased = peak is None and fit_ignores_data(
+        x_cleaned, y_cleaned, err_cleaned, x_star, y_out
+    )
     return peak, biased
 
 
@@ -239,8 +246,9 @@ def _fit_variable(
             cleaned_by_bounds[attempt_bounds] = clean_channels(
                 x, y, err, attempt_bounds, anchors, pedestal_rho, scale_per_slice
             )
+        cleaned = cleaned_by_bounds[attempt_bounds]
         result = _attempt_fit(
-            cleaned_by_bounds[attempt_bounds],
+            cleaned,
             x_star,
             min_points,
             attempt_bounds,
@@ -249,7 +257,7 @@ def _fit_variable(
         )
         if result is None:
             continue
-        peak, biased = _fit_problems(result.fit, x_star, x, y, err)
+        peak, biased = _fit_problems(result.fit, x_star, cleaned)
         if peak is None and not biased:
             status = STATUS_OK if n_attempt == 0 else STATUS_REPAIRED
             return replace(result, status=status)
@@ -273,7 +281,7 @@ def _fit_variable(
     result = _attempt_fit(cleaned, x_star, min_points, bounds, pedestal_rho)
     if result is None:
         return _no_fit(STATUS_CULLED)
-    peak, biased = _fit_problems(result.fit, x_star, x, y, err)
+    peak, biased = _fit_problems(result.fit, x_star, cleaned)
     if peak is not None or biased:
         return _no_fit(STATUS_CULLED)
     return replace(result, status=STATUS_REPAIRED)

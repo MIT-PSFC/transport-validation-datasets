@@ -77,6 +77,7 @@ from transport_validation_datasets.machine.generic import (
     POWER_OHM_DESCRIPTION,
     POWER_SMOOTHING_WINDOW,
     PRIVATE_FLUX_MARGIN,
+    SAMPLE_TIME_TOL,
     SECANT_PSI_N,
     SOL_EXTENSIONS,
     hold_from_usable_reconstructions,
@@ -2393,6 +2394,7 @@ class DataWorkflow(ABC):
         and fit_rejection_reason on the slices left.
         Fit slices outside the grid span were fit before a filter change cut them, and are dropped,
         so a filter change restacks on the old fits.
+        The span is widened by SAMPLE_TIME_TOL on both sides for the float32 round-off of the slice times.
         A rejected shot is logged with its reason.
 
         Args:
@@ -2406,9 +2408,16 @@ class DataWorkflow(ABC):
         rejection_reason = self.shot_rejection_reason(ds_unprocessed)
         if rejection_reason is None:
             grid_times = np.asarray(ds_unprocessed[TIME_COORD].values, dtype=float)
-            slice_times = ds_fit[TIME_COORD].squeeze(EPISODE_DIM, drop=True).values
-            in_grid_span = (slice_times >= np.nanmin(grid_times)) & (
-                slice_times <= np.nanmax(grid_times)
+            slice_times_stored = ds_fit[TIME_COORD].squeeze(EPISODE_DIM, drop=True)
+            slice_times = np.asarray(slice_times_stored.values, dtype=float)
+            # The fit files store the slice times as float32,
+            # so a slice on a grid edge can round just past it
+            grid_start = np.nanmin(grid_times)
+            grid_end = np.nanmax(grid_times)
+            grid_span_start = grid_start - SAMPLE_TIME_TOL
+            grid_span_end = grid_end + SAMPLE_TIME_TOL
+            in_grid_span = (slice_times >= grid_span_start) & (
+                slice_times <= grid_span_end
             )
             n_outside = int((~in_grid_span).sum())
             if n_outside:
