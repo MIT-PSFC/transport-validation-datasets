@@ -245,7 +245,11 @@ class D3DDataWorkflow(DataWorkflow):
         # and a lost fringe count drives it negative (199126, down to -1.7e20)
         "n_e_line_average": 5e17,
     }
-    max_filter = {"greenwald_fraction": 2.0}
+    max_filter = {
+        "greenwald_fraction": 2.0,
+        # DIII-D ECRF gyrotrons cannot exceed this, catches corrupted echpwrc traces such as 198890
+        "power_ec": 6e6,
+    }
     # Only obvious spikes, these signals tend to be noisy on DIII-D
     transient_filter = {"power_ohm": (10e6, 0.0), "power_radiated": (15e6, 0.0)}
     # Fitted to 53 hand-labeled crashes:
