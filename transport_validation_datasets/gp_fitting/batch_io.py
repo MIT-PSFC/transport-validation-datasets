@@ -62,7 +62,7 @@ class FitBounds:
     """
 
     l1_min: float = 0.4
-    l1_max: float = 0.7
+    l1_max: float = 1.5
     var_min: float = 1.0e-2
     var_max: float = 20.0
 
@@ -159,12 +159,14 @@ class FitBatch:
         bounds: Per-variable fit bound knobs, keyed by FIT_VARIABLES.
         anchors: Per-variable virtual observations, keyed by FIT_VARIABLES.
         pedestal_rho_tor_norm: Pedestal location for the methods whose model has one
-            (zk's length-scale transition, akho's mtanh centre).
+            (zk's initial mtanh centre, akho's mtanh centre).
         sol_extension: How the staged positions continue outside the LCFS (machine.generic.SOL_EXTENSIONS).
             Workers never read it, it only keeps a resumed run from mixing extensions.
         fit_mode: One of the FIT_MODE_* values, how the rows were built.
-        error_floors: Per-variable (fraction, floor) the staged error bars were raised to (cleaning.floor_errors),
+        error_floors: Optional per-variable (fraction, floor) metadata staged with the batch,
             empty for none. Workers never read it, it only keeps a resumed run from mixing floors.
+        coverage_limits: (core_max, edge_min, max_interior_gap) radial coverage thresholds
+            used at staging. Workers never read them, they prevent reusing stale staged batches.
     """
 
     shot_inputs: dict[int, ShotFitInput]
@@ -177,6 +179,7 @@ class FitBatch:
     sol_extension: str
     fit_mode: str = FIT_MODE_SAMPLE
     error_floors: dict[str, tuple[float, float]] = field(default_factory=dict)
+    coverage_limits: tuple[float, float, float] = (0.10, 0.80, 0.30)
 
 
 @dataclass
@@ -261,6 +264,7 @@ def pack_fit_batch(path: Path | str, batch: FitBatch):
         "fit_mode": np.str_(batch.fit_mode),
         "sol_extension": np.str_(batch.sol_extension),
         "error_floors": np.str_(_error_floors_json(batch.error_floors)),
+        "coverage_limits": np.asarray(batch.coverage_limits, dtype=np.float64),
     }
     for var in FIT_VARIABLES:
         for f in fields(FitBounds):
@@ -338,6 +342,11 @@ def _unpack_batch(data, shot_inputs: dict[int, ShotFitInput]) -> FitBatch:
         sol_extension=str(data["sol_extension"].item()),
         fit_mode=str(data["fit_mode"].item()),
         error_floors=json.loads(str(data["error_floors"].item())),
+        coverage_limits=(
+            tuple(float(v) for v in data["coverage_limits"].tolist())
+            if "coverage_limits" in data
+            else (0.10, 0.80, 0.30)
+        ),
     )
 
 
@@ -451,6 +460,7 @@ def fit_batch_settings(batch: FitBatch) -> dict[str, str]:
         "min_points": str(int(batch.min_points)),
         "scale_per_slice": str(bool(batch.scale_per_slice)),
         "error_floors": _error_floors_json(batch.error_floors),
+        "coverage_limits": json.dumps([float(v) for v in batch.coverage_limits]),
     }
 
 

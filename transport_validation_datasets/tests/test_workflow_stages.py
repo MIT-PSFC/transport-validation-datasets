@@ -84,10 +84,10 @@ def parabola(rho_tor_norm: np.ndarray) -> np.ndarray:
 
 
 def pedestal(rho_tor_norm: np.ndarray) -> np.ndarray:
-    # A broad core and a steep tanh pedestal at 0.95, as in H-mode
+    # A broad core, a steep tanh pedestal at 0.95, and a realistic SOL foot (~2% of core)
     core = 1.0 - 0.3 * rho_tor_norm**2
     tanh_edge = np.tanh((rho_tor_norm - 0.95) / 0.02)
-    return core * 0.5 * (1.0 - tanh_edge)
+    return 0.02 + 0.98 * core * 0.5 * (1.0 - tanh_edge)
 
 
 def shot_scale(shot: int) -> float:
@@ -123,8 +123,8 @@ def make_source_dataset(
         te[row, 2:] = np.nan
         ne[row, 2:] = np.nan
     if bad_readings:
-        # First sample: a Te reading at a tenth of its neighbours, and an ne error 20 times theirs
-        te[sample_rows[0], MISFIRED_TE_CHANNEL] *= 0.1
+        # First sample: a non-positive Te reading and an ne error exceeding the value (200% relative)
+        te[sample_rows[0], MISFIRED_TE_CHANNEL] = 0.0
         ne_error[sample_rows[0], NOISY_NE_CHANNEL] *= 20.0
         # Second sample: every channel inside rho_tor_norm 0.3 lost
         lost_in_core = RHO_TOR_NORM_CH < 0.3

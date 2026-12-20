@@ -1,8 +1,8 @@
 """The zk worker's per-slice robustness, without a real GP fit.
 
 The per-variable fit is monkeypatched on a three-slice batch:
-one slice raises or comes back non-finite, the others fit,
-and the batch must come back with that one slice STATUS_FAILED and the rest STATUS_OK.
+one slice raises, comes back non-finite, or has too few effective inliers,
+and the batch must report that slice with the right STATUS_* while the others stay STATUS_OK.
 """
 
 from functools import partial
@@ -12,8 +12,10 @@ import pytest
 
 import transport_validation_datasets.gp_fitting.worker_zk as worker_zk
 from transport_validation_datasets.gp_fitting.batch_io import (
+    STATUS_CULLED,
     STATUS_FAILED,
     STATUS_OK,
+    STATUS_SKIPPED,
     FitAnchors,
     FitBatch,
     ShotFitInput,
@@ -23,10 +25,10 @@ from transport_validation_datasets.gp_fitting.worker_base import (
     VariableFit,
     map_slices,
 )
-from transport_validation_datasets.gp_fitting.zk.gp import ProfileFit
+from transport_validation_datasets.gp_fitting.zk.gp import HYP_NAMES, ProfileFit
 
-X_CHANNELS = np.linspace(0.1, 0.9, 6)
-X_STAR = np.linspace(0.0, 1.2, 13)
+X_CHANNELS = np.linspace(0.05, 0.95, 8)
+X_STAR = np.linspace(0.0, 1.6, 17)
 # A value no profile reaches, marking the slice that must fail
 BAD_MARKER = 999.0
 BAD_SLICE = 1
@@ -35,13 +37,13 @@ N_SLICES = 3
 
 def _anchors() -> FitAnchors:
     return FitAnchors(
-        value=np.array([[1.3, 0.0, 0.05]]), grad=np.array([[1.3, 0.0, 0.5]])
+        value=np.array([[1.3, 0.0, 0.01]]), grad=np.array([[1.3, 0.0, 0.1]])
     )
 
 
 def _batch() -> FitBatch:
     x_rows = np.tile(X_CHANNELS, (N_SLICES, 1))
-    y_rows = np.tile(1.0 - X_CHANNELS**2, (N_SLICES, 1))
+    y_rows = np.tile(1.0 - 0.8 * X_CHANNELS**2, (N_SLICES, 1))
     y_rows[BAD_SLICE, 0] = BAD_MARKER
     err_rows = np.full(x_rows.shape, 0.05)
     shot_input = ShotFitInput(
@@ -55,8 +57,8 @@ def _batch() -> FitBatch:
     return FitBatch(
         shot_inputs={1: shot_input},
         x_star=X_STAR,
-        min_points=3,
-        scale_per_slice=False,
+        min_points=6,
+        scale_per_slice=True,
         bounds=default_fit_bounds(),
         anchors={"te": _anchors(), "ne": _anchors()},
         pedestal_rho_tor_norm=1.0,
@@ -68,7 +70,7 @@ def _is_bad(y: np.ndarray) -> bool:
     return bool(np.nanmax(y) >= BAD_MARKER)
 
 
-def _healthy_fit() -> ProfileFit:
+def _healthy_fit(n_eff: float = 7.5) -> ProfileFit:
     profile = np.maximum(1.0 - X_STAR**2, 0.0)
     return ProfileFit(
         fit=profile,
@@ -76,21 +78,23 @@ def _healthy_fit() -> ProfileFit:
         latent_std=np.full_like(profile, 0.04),
         grad=-2.0 * X_STAR,
         grad_std=np.full_like(profile, 0.1),
-        hyps=np.array([2.0, 0.5, 0.3, 0.1]),
-        capped=False,
+        hyps=np.ones(len(HYP_NAMES)),
+        weights=np.ones(X_CHANNELS.size),
+        n_eff=n_eff,
+        w_rms=0.9,
     )
 
 
-def _expected_statuses() -> list[int]:
+def _expected_statuses(bad_status: int = STATUS_FAILED) -> list[int]:
     expected = np.full(N_SLICES, STATUS_OK)
-    expected[BAD_SLICE] = STATUS_FAILED
+    expected[BAD_SLICE] = bad_status
     return expected.tolist()
 
 
 def test_slice_that_raises_fails_alone_in_a_pool_and_raises_serially(monkeypatch):
     def fit_variable(x, y, err, *args):
         if _is_bad(y):
-            raise RuntimeError("mkgp blew up")
+            raise RuntimeError("solver blew up")
         healthy = _healthy_fit()
         return VariableFit(
             fit=healthy.fit,
@@ -104,36 +108,64 @@ def test_slice_that_raises_fails_alone_in_a_pool_and_raises_serially(monkeypatch
 
     monkeypatch.setattr(worker_zk, "_fit_variable", fit_variable)
 
-    # The guarded fit a pool runs, here in the serial loop so the monkeypatch holds
     guarded_fit_slice = partial(worker_zk._fit_slice, guarded=True)
     output = map_slices(guarded_fit_slice, _batch())[1]
 
-    assert output.te_status.tolist() == _expected_statuses()
-    assert output.ne_status.tolist() == _expected_statuses()
+    assert output.te_status.tolist() == _expected_statuses(STATUS_FAILED)
+    assert output.ne_status.tolist() == _expected_statuses(STATUS_FAILED)
     assert np.isnan(output.te_fit[BAD_SLICE]).all()
     assert np.isfinite(output.te_fit[[0, 2]]).all()
-    # A serial run is the local one, where the error must reach the debugger
-    with pytest.raises(RuntimeError, match="mkgp blew up"):
+    with pytest.raises(RuntimeError, match="solver blew up"):
         worker_zk.fit_batch(_batch(), num_workers=1)
 
 
 def test_non_finite_fit_fails_alone(monkeypatch):
-    def clean_channels(x, y, err, bounds, anchors, pedestal_rho, scale_per_slice):
-        valid = np.isfinite(y)
-        return x[valid], y[valid], err[valid], 1.0, anchors
-
     def fit_profile(data_x, data_y, *args, **kwargs):
         healthy = _healthy_fit()
         if _is_bad(data_y):
             healthy.fit[:] = np.nan
         return healthy
 
-    monkeypatch.setattr(worker_zk, "clean_channels", clean_channels)
     monkeypatch.setattr(worker_zk, "fit_profile", fit_profile)
 
     output = worker_zk.fit_batch(_batch(), num_workers=1)[1]
 
-    assert output.te_status.tolist() == _expected_statuses()
-    assert output.ne_status.tolist() == _expected_statuses()
+    assert output.te_status.tolist() == _expected_statuses(STATUS_FAILED)
+    assert output.ne_status.tolist() == _expected_statuses(STATUS_FAILED)
     assert np.isnan(output.ne_fit[BAD_SLICE]).all()
     assert np.isfinite(output.ne_fit[[0, 2]]).all()
+
+
+def test_low_effective_inliers_culls_slice(monkeypatch):
+    def fit_profile(data_x, data_y, *args, **kwargs):
+        return _healthy_fit(n_eff=2.0 if _is_bad(data_y) else 7.5)
+
+    monkeypatch.setattr(worker_zk, "fit_profile", fit_profile)
+
+    output = worker_zk.fit_batch(_batch(), num_workers=1)[1]
+
+    assert output.te_status.tolist() == _expected_statuses(STATUS_CULLED)
+    assert output.ne_status.tolist() == _expected_statuses(STATUS_CULLED)
+    assert np.isnan(output.te_fit[BAD_SLICE]).all()
+    assert np.isfinite(output.te_fit[[0, 2]]).all()
+
+
+def test_too_few_points_skipped_and_small_min_points_not_falsely_culled(monkeypatch):
+    batch = _batch()
+    batch.min_points = 5
+    si = batch.shot_inputs[1]
+    # Slice 0 has only 4 valid points -> STATUS_SKIPPED
+    # slice 1 has 5 valid points and n_eff=4.5 -> STATUS_OK
+    si.te_y[0, 4:] = np.nan
+    si.te_y[1, 5:] = np.nan
+
+    def fit_profile(data_x, data_y, *args, **kwargs):
+        return _healthy_fit(n_eff=4.5 if data_x.size == 5 else 7.5)
+
+    monkeypatch.setattr(worker_zk, "fit_profile", fit_profile)
+
+    output = worker_zk.fit_batch(batch, num_workers=1)[1]
+
+    assert output.te_status.tolist() == [STATUS_SKIPPED, STATUS_OK, STATUS_OK]
+    assert np.isnan(output.te_fit[0]).all()
+    assert np.isfinite(output.te_fit[1]).all()

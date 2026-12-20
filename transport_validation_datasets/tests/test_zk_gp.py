@@ -1,65 +1,124 @@
-"""Check that a zk fit reports whether its winning Adam ascent stopped at the iteration cap.
-
-The flag reads a line mkgp prints at the cap and matches the winning ascent by its LML,
-both private behavior of the pinned mkgp 3.1.5.
-"""
-
-from types import SimpleNamespace
+"""Core behavior tests for the zk monotonic mtanh + Student-t log-ratio GP fitter."""
 
 import numpy as np
-import pytest
 
-import transport_validation_datasets.gp_fitting.zk.gp as zk_gp
 from transport_validation_datasets.gp_fitting.batch_io import FitAnchors, FitBounds
+from transport_validation_datasets.gp_fitting.zk.gp import (
+    HYP_NAMES,
+    fit_profile,
+    mtanh_eval,
+)
 
-PEDESTAL_RHO = 0.95
-X_CHANNELS = np.linspace(0.05, 1.0, 14)
-Y_CHANNELS = 1.0 - 0.8 * X_CHANNELS**2
-ERR_CHANNELS = np.full(X_CHANNELS.size, 0.03)
-X_STAR = np.linspace(0.0, 1.2, 25)
 ANCHORS = FitAnchors(
-    value=np.array([[1.2, 0.0, 0.01]]),
-    grad=np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.1]]),
+    value=np.array(
+        [
+            [1.3, 0.0, 0.01],
+            [1.4, 0.0, 0.01],
+            [1.5, 0.0, 0.01],
+            [1.6, 0.0, 0.01],
+        ]
+    ),
+    grad=np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.3, 0.0, 0.1],
+            [1.4, 0.0, 0.1],
+            [1.5, 0.0, 0.1],
+            [1.6, 0.0, 0.1],
+        ]
+    ),
 )
 
 
-def _fit(monkeypatch, maxiter, tolerance):
-    monkeypatch.setattr(zk_gp, "OPTIMIZER_MAXITER", maxiter)
-    monkeypatch.setattr(zk_gp, "OPTIMIZER_LML_TOLERANCE", tolerance)
-    return zk_gp.fit_profile(
-        X_CHANNELS,
-        Y_CHANNELS,
-        ERR_CHANNELS,
-        X_STAR,
-        FitBounds(),
-        ANCHORS,
-        PEDESTAL_RHO,
+def _pedestal_truth(rho: np.ndarray) -> np.ndarray:
+    core = 2.0 * (1.0 - 0.5 * rho**2)
+    ped = 0.5 * (1.0 - np.tanh((rho - 0.96) / 0.025))
+    return core * ped + 0.015
+
+
+def test_clean_pedestal_fit_accuracy_derivatives_and_zero_tail():
+    x_ch = np.linspace(0.03, 1.06, 30)
+    y_ch = _pedestal_truth(x_ch)
+    err_ch = np.maximum(0.05 * y_ch, 0.005)
+    x_star = np.linspace(0.0, 1.6, 81)
+    eps = 1e-5
+    x_eval = np.concatenate([x_star, x_star[1:-1] - eps, x_star[1:-1] + eps])
+
+    pf = fit_profile(x_ch, y_ch, err_ch, x_eval, FitBounds(), ANCHORS)
+
+    assert pf is not None
+    assert pf.hyps.size == len(HYP_NAMES)
+    n = x_star.size
+    m = n - 2
+    fit0 = pf.fit[:n]
+    grad0 = pf.grad[:n]
+    grad_std0 = pf.grad_std[:n]
+
+    # Axis symmetry and non-negativity
+    assert abs(grad0[0]) < 1e-10
+    assert abs(grad_std0[0]) < 1e-10
+    assert (fit0 >= 0.0).all()
+
+    # Analytical gradient matches centered finite differences
+    fd = (pf.fit[n + m :] - pf.fit[n : n + m]) / (2.0 * eps)
+    mask = fit0[1:-1] > 1e-3
+    np.testing.assert_allclose(grad0[1:-1][mask], fd[mask], rtol=1e-4, atol=1e-4)
+
+    # Profile tracks the true pedestal inside the LCFS and drives to zero past rho = 1.3
+    inside = x_star <= 1.0
+    assert (
+        np.sqrt(np.mean((fit0[inside] - _pedestal_truth(x_star[inside])) ** 2)) < 0.08
     )
+    tail = x_star >= 1.3
+    assert np.max(np.abs(fit0[tail])) < 0.02
+    assert np.max(np.abs(grad0[tail])) < 0.05
 
 
-@pytest.mark.parametrize(
-    "maxiter, tolerance, capped",
-    [
-        # No step changes the LML by this little before the cap
-        (50, 1.0e-12, True),
-        # Every ascent meets this tolerance long before the cap
-        (2000, 1.0e-1, False),
-    ],
-)
-def test_capped_flag_follows_optimizer_stop(monkeypatch, maxiter, tolerance, capped):
-    profile = _fit(monkeypatch, maxiter, tolerance)
-    assert profile is not None
-    assert profile.capped is capped
+def test_student_t_downweights_large_spike_without_distorting_profile():
+    x_ch = np.linspace(0.03, 1.06, 30)
+    y_clean = _pedestal_truth(x_ch)
+    err_ch = np.maximum(0.05 * y_clean, 0.005)
+    y_spike = y_clean.copy()
+    y_spike[10] *= 4.0  # massive isolated spike in mid-radius
+    x_star = np.linspace(0.0, 1.6, 81)
+
+    pf_clean = fit_profile(x_ch, y_clean, err_ch, x_star, FitBounds(), ANCHORS)
+    pf_spike = fit_profile(x_ch, y_spike, err_ch, x_star, FitBounds(), ANCHORS)
+
+    assert pf_clean is not None and pf_spike is not None
+    assert pf_spike.weights[10] < 0.2
+    inside = x_star <= 1.0
+    assert np.max(np.abs(pf_spike.fit[inside] - pf_clean.fit[inside])) < 0.15
 
 
-@pytest.mark.parametrize("capped_winner", [True, False])
-def test_capped_flag_taken_from_highest_lml_ascent(capped_winner):
-    # mkgp keeps the ascent with the highest LML, a losing ascent says nothing about the fit
-    lml_winner = 12.5
-    adam_runs = [
-        (not capped_winner, 3.0),
-        (capped_winner, lml_winner),
-        (not capped_winner, 9.0),
-    ]
-    gp = SimpleNamespace(adam_runs=adam_runs, get_gp_lml=lambda: lml_winner)
-    assert zk_gp._winning_ascent_capped(gp) is capped_winner
+def test_mtanh_derivative_and_fit_bounds_and_anchor_edge_cases():
+    rho = np.linspace(0.0, 1.5, 31)
+    params = np.array([0.01, 0.5, 0.8, 0.95, 0.04])
+    m0, dm0 = mtanh_eval(rho, params)
+    eps = 1e-6
+    m_up, _ = mtanh_eval(rho + eps, params)
+    m_dn, _ = mtanh_eval(rho - eps, params)
+    assert abs(dm0[0]) < 1e-14
+    np.testing.assert_allclose(
+        dm0[1:], (m_up[1:] - m_dn[1:]) / (2.0 * eps), rtol=1e-5, atol=1e-6
+    )
+    assert np.all(np.diff(m0) <= 1e-12)
+
+    # FitBounds clamp ell, predictive std >= latent std, and zero-error value anchors do not crash
+    x_ch = np.linspace(0.03, 1.04, 24)
+    y_ch = _pedestal_truth(x_ch)
+    err_ch = np.maximum(0.05 * y_ch, 0.005)
+    x_star = np.linspace(0.0, 1.5, 31)
+    bounds = FitBounds(l1_min=0.45, l1_max=0.65)
+    zero_err_anchors = FitAnchors(
+        value=np.array([[1.3, 0.0, 0.0]]),
+        grad=np.empty((0, 3)),
+    )
+    pf = fit_profile(x_ch, y_ch, err_ch, x_star, bounds, zero_err_anchors)
+    assert pf is not None
+    assert 0.45 - 1e-6 <= pf.hyps[1] <= 0.65 + 1e-6
+    assert (pf.std >= pf.latent_std - 1e-12).all()
+    assert (
+        fit_profile(np.empty(0), np.empty(0), np.empty(0), x_star, bounds, ANCHORS)
+        is None
+    )

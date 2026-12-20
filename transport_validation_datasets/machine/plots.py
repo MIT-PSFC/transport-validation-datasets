@@ -472,10 +472,9 @@ def plot_ts_fits(
             the same units the fit consumed (Te [keV], ne [1e20 m^-3]).
         fit_output: ShotFitOutput whose rows align with ts_time.
         rho_tor_norm_fit: (n_x,) rho_tor_norm grid the fits were predicted on.
-        channel_groups: Optional (mask, color, label) triples to split the
-            channels by diagnostic; one blue "raw TS" group when None. A mask
-            is (n_ch,) for a fixed split (C-Mod core vs edge Thomson) or
-            (n_t, n_ch) when the split varies per slice.
+        channel_groups: Optional (mask, color, label) triples to split the channels by diagnostic.
+            one blue "raw TS" group when None.
+            A mask is (n_ch,) for a fixed split (C-Mod core vs edge Thomson) or (n_t, n_ch) when the split varies per slice.
         max_pages: Evenly sample the fitted slices down to at most this many
             pages. None plots every fitted slice.
         window_bounds: (n_t, 2) start and end [s] of the time window each
@@ -486,8 +485,7 @@ def plot_ts_fits(
             A page shows those of its own sample, or of every sample in its window.
 
     Returns:
-        The number of pages written; a shot with no fitted slice writes an
-        empty PDF.
+        The number of pages written. A shot with no fitted slice writes an empty PDF.
     """
     from matplotlib.backends.backend_pdf import PdfPages
 
@@ -579,25 +577,33 @@ def plot_ts_fits(
                 )
                 ax.set_ylim(bottom=0, top=ylims[var])
                 _style_ts_panel(ax, label, title)
-                # The annotation layout is the zk method's (4 hyperparameters),
-                # other methods' diagnostics are skipped here.
+                # Annotate hyperparameters for the zk method (8 params) and legacy 4-param fits.
                 hyps_all = getattr(fit_output, f"{var}_hyps")
-                if (
-                    hyps_all is not None
-                    and hyps_all.shape[1] == 4
-                    and np.isfinite(hyps_all[i_time]).all()
-                ):
-                    var_h, l1, l2, lw = hyps_all[i_time]
-                    ax.text(
-                        0.98,
-                        0.98,
-                        f"var={var_h:.2f}  l1={l1:.2f}\nl2={l2:.2f}  lw={lw:.2f}",
-                        transform=ax.transAxes,
-                        ha="right",
-                        va="top",
-                        fontsize=7,
-                        family="monospace",
-                    )
+                if hyps_all is not None and np.isfinite(hyps_all[i_time]).all():
+                    if hyps_all.shape[1] == 8:
+                        sf, ell, jit, _, _, _, xped, w = hyps_all[i_time]
+                        label_text = (
+                            f"sf={sf:.2f}  ell={ell:.2f}  jit={jit:.3f}\n"
+                            f"xped={xped:.2f}  w={w:.3f}"
+                        )
+                    elif hyps_all.shape[1] == 4:
+                        var_h, l1, l2, lw = hyps_all[i_time]
+                        label_text = (
+                            f"var={var_h:.2f}  l1={l1:.2f}\nl2={l2:.2f}  lw={lw:.2f}"
+                        )
+                    else:
+                        label_text = None
+                    if label_text is not None:
+                        ax.text(
+                            0.98,
+                            0.98,
+                            label_text,
+                            transform=ax.transAxes,
+                            ha="right",
+                            va="top",
+                            fontsize=7,
+                            family="monospace",
+                        )
 
                 ax = axes[1, i_var]
                 _plot_fit_band(

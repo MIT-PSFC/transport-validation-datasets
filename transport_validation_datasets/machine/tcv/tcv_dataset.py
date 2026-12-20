@@ -17,19 +17,10 @@ import xarray as xr
 from loguru import logger
 from numpy.lib.stride_tricks import sliding_window_view
 
-from transport_validation_datasets.cleaning import (
-    MAX_FIT_RHO_TOR_NORM,
-    branch_disagreement_errors,
-    drop_huge_error_readings,
-    floor_errors,
-    low_side_channels,
-    persistently_low_channels,
-)
-from transport_validation_datasets.gp_fitting.batch_io import FitBounds, ShotFitInput
+from transport_validation_datasets.gp_fitting.batch_io import ShotFitInput
 from transport_validation_datasets.machine.generic import (
     absent_heating_powers,
     channel_fit_rows,
-    channel_rows_at_times,
     injected_power_on_grid,
     make_uniform_1kHz_timebase,
     map_ts_channels_to_rho_tor_norm,
@@ -287,15 +278,6 @@ class TCVDataWorkflow(DataWorkflow):
     # and every signal of the reconstruction and the Thomson mapping come from that fit.
     shot_blacklist = (69972, 79036)
 
-    # GP fit staging knobs, C-Mod's to start with, each slice normalized to a max of 1
-    fit_min_points = 10
-    # The TCV Thomson calibration is good to a few percent
-    error_floors = {"te": (0.05, 0.01), "ne": (0.05, 0.01)}
-    fit_bounds = {
-        "te": FitBounds(l1_min=0.35, var_min=1.0),
-        "ne": FitBounds(l1_min=0.55, l1_max=1.0, var_min=1.0),
-    }
-
     def get_shotlist_from_source(self) -> list[int]:
         """List every shot with both a DEFUSE export and a LIUQE MEQ database.
 
@@ -401,17 +383,11 @@ class TCVDataWorkflow(DataWorkflow):
 
         1: Map the TS channels onto rho_tor_norm through the nearest LIUQE reconstruction
         2: Convert to the fit units (Te [keV], ne [1e20 m^-3])
-        3: Drop every channel whose Te or ne error exceeds its value (cleaning.drop_huge_error_readings)
-        4: Drop, for the whole shot, the channels of each variable reading far under their neighbours (cleaning.persistently_low_channels)
-        5: Floor the errors (error_floors, cleaning.floor_errors)
-        6: Inflate the errors where the branches below and above the axis disagree (cleaning.branch_disagreement_errors)
-        7: Drop the channels past cleaning.MAX_FIT_RHO_TOR_NORM
 
-        The vertical chord at R = 0.9 m crosses every flux surface twice, below and above the axis.
-        Te below the axis reads a few percent above Te above it (3-8 percent on four shots, ne 1-4 percent),
-        so step 6 makes both branches consistent with a profile between them.
-        Step 4 runs before it, so a broken channel does not inflate the errors of the good ones around it.
-        The channels under the lower X-point are left unmapped by map_ts_channels_to_rho_tor_norm (private flux region).
+        The shared minimal sanity screen (cleaning.clean_fit_rows) and radial coverage
+        gate (cleaning.drop_poor_coverage_rows) run in DataWorkflow.stage_fit_batches,
+        and the Student-t GP handles isolated outliers and minor branch scatter directly.
+        The channels under the lower X-point are left unmapped by map_ts_channels_to_rho_tor_norm.
 
         Args:
             shot: Shot number being staged.
@@ -429,31 +405,6 @@ class TCVDataWorkflow(DataWorkflow):
             return None
 
         te_y, te_err, ne_y, ne_err = channel_fit_rows(ds_shot, ts_times)
-        te_y, ne_y = drop_huge_error_readings(te_y, te_err, ne_y, ne_err, shot)
-
-        te_low = persistently_low_channels(rho_tor_norm, te_y)
-        ne_low = persistently_low_channels(rho_tor_norm, ne_y)
-        te_y[:, te_low] = np.nan
-        ne_y[:, ne_low] = np.nan
-        if te_low.any() or ne_low.any():
-            logger.info(
-                f"Shot {shot}: dropped persistently low te channels {np.flatnonzero(te_low).tolist()} "
-                f"and ne channels {np.flatnonzero(ne_low).tolist()}"
-            )
-
-        te_err = floor_errors(te_y, te_err, *self.error_floors["te"])
-        ne_err = floor_errors(ne_y, ne_err, *self.error_floors["ne"])
-
-        z_channel = channel_rows_at_times(ds_shot["ts_channel_z"], ts_times)
-        below_axis = low_side_channels(rho_tor_norm, z_channel)
-        te_err = branch_disagreement_errors(rho_tor_norm, te_y, te_err, below_axis)
-        ne_err = branch_disagreement_errors(rho_tor_norm, ne_y, ne_err, below_axis)
-
-        with np.errstate(invalid="ignore"):
-            rho_tor_norm = np.where(
-                rho_tor_norm <= MAX_FIT_RHO_TOR_NORM, rho_tor_norm, np.nan
-            )
-
         return ShotFitInput(
             x=rho_tor_norm,
             te_y=te_y,

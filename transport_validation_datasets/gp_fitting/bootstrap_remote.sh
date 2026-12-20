@@ -27,7 +27,7 @@ WORKDIR="$2"
 PYVER="${3:-3.12}"
 
 # Exact pins, kept in sync with uv.lock.
-# The zk worker pokes a non-public mkgp attribute (_imax in zk/gp.py),
+# The akho worker pokes a non-public mkgp attribute (_imax in akho/gp.py),
 # and a cluster fit only matches a local one when numpy and scipy are the same builds.
 MKGP_SPEC="mkgp==3.1.5"
 NUMPY_SPEC="numpy==1.26.4"

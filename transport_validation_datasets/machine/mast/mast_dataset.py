@@ -22,12 +22,10 @@ from loguru import logger
 
 from transport_validation_datasets import PACKAGE_ROOT
 from transport_validation_datasets.cleaning import (
-    MAX_FIT_RHO_TOR_NORM,
-    branch_disagreement_errors,
-    drop_huge_error_readings,
+    drop_non_flux_function_slices,
     low_side_channels,
 )
-from transport_validation_datasets.gp_fitting.batch_io import FitBounds, ShotFitInput
+from transport_validation_datasets.gp_fitting.batch_io import ShotFitInput
 from transport_validation_datasets.machine.generic import (
     POWER_SMOOTHING_WINDOW,
     absent_heating_powers,
@@ -73,8 +71,8 @@ SHOT_WINDOW_MIN_IP = 100e3
 # 20 percent in Te and 7 percent in ne at rho 0.8-0.85, and 42 and 18 percent at 0.85-0.9,
 # while its own point-to-point scatter stayed below the outboard's.
 # It has 3-5 times the outboard's channels there and steered the edge fit, so it is dropped.
-# Inside it the two branches inflate each other's errors where they disagree (cleaning.branch_disagreement_errors),
-# past it only the outboard branch is left, with nothing to disagree with.
+# Inside it, slices with strong systematic inboard-vs-outboard disagreement are dropped
+# (cleaning.drop_non_flux_function_slices); past it only the outboard branch is kept.
 MAX_INBOARD_RHO_TOR_NORM = 0.8
 
 # efm signal -> standardized name.
@@ -337,19 +335,6 @@ class MASTDataWorkflow(DataWorkflow):
     # GP fit staging knobs.
     # A 1/60 step puts 1.0 and 1.1 on the grid.
     fit_rho_tor_norm = np.linspace(0.0, 1.6, 97)
-    fit_min_points = 10
-    # Both variables share the same bounds on MAST:
-    # - l1 floor 0.2: MAST cores carry structure a longer scale smooths away,
-    #   e.g. a hollow Te in the current ramp or a flat core with a knee at rho ~0.45
-    # - var ceiling 5: on slices with an empty core the marginal likelihood
-    #   rails the amplitude at the default ceiling of 20, which invents core
-    #   values several times the slice max with a band to match.
-    #   5 allows a prior amplitude of ~2x the slice max and
-    #   leaves every data-covered region untouched.
-    fit_bounds = {
-        "te": FitBounds(l1_min=0.2, var_max=5.0),
-        "ne": FitBounds(l1_min=0.2, var_max=5.0),
-    }
 
     # The public S3 store tolerates concurrent reads, and every read is a
     # round trip, so staging scales almost linearly until the store throttles
@@ -414,18 +399,12 @@ class MASTDataWorkflow(DataWorkflow):
 
         1: Map the TS channels onto rho_tor_norm through the nearest reconstruction
         2: Convert to the fit units (Te [keV], ne [1e20 m^-3])
-        3: Drop every channel whose Te or ne error exceeds its value (cleaning.drop_huge_error_readings)
-        4: Drop the inboard channels past MAX_INBOARD_RHO_TOR_NORM
-        5: Inflate the errors where the inboard and outboard branches disagree (cleaning.branch_disagreement_errors)
-        6: Drop the channels outside the fittable range
+        3: Drop slices where inboard and outboard branches systematically disagree
+           in Te or ne (cleaning.drop_non_flux_function_slices)
+        4: Drop the inboard channels past MAX_INBOARD_RHO_TOR_NORM (center-column mapping bias)
 
-        BOTH sides of the chord are fit, the inboard side only inside MAX_INBOARD_RHO_TOR_NORM.
-        The inboard side maps onto the same rho_tor_norm through the reconstruction's interior flux,
-        which a magnetics-only reconstruction does not pin precisely,
-        and on a spherical tokamak Te is not strictly a flux function (poloidal asymmetries can be real).
-
-        The chord at z = TS_CHANNEL_Z can pass 0.15-0.25 m above the axis, leaving the core an extrapolation,
-        so the packaged shotlist keeps only shots whose chord passes near the axis.
+        The shared minimal sanity screen (cleaning.clean_fit_rows) and radial coverage
+        gate (cleaning.drop_poor_coverage_rows) run in DataWorkflow.stage_fit_batches.
 
         Args:
             shot: Shot number being staged.
@@ -443,27 +422,26 @@ class MASTDataWorkflow(DataWorkflow):
             return None
 
         te_y, te_err, ne_y, ne_err = channel_fit_rows(ds_shot, ts_times)
-        # The read keeps only positive values with positive errors, see _thomson_dataset
-        te_y, ne_y = drop_huge_error_readings(te_y, te_err, ne_y, ne_err, shot)
-
         r_channel = channel_rows_at_times(ds_shot["ts_channel_r"], ts_times)
         inboard = low_side_channels(rho_tor_norm, r_channel)
+
+        te_y, te_err, ne_y, ne_err = drop_non_flux_function_slices(
+            rho_tor_norm, te_y, te_err, ne_y, ne_err, inboard, shot
+        )
+
         with np.errstate(invalid="ignore"):
             inboard_edge = inboard & (rho_tor_norm > MAX_INBOARD_RHO_TOR_NORM)
-        n_inboard_edge = int((inboard_edge & np.isfinite(te_y)).sum())
+        n_inboard_edge = int(
+            (inboard_edge & (np.isfinite(te_y) | np.isfinite(ne_y))).sum()
+        )
         te_y = np.where(inboard_edge, np.nan, te_y)
+        te_err = np.where(inboard_edge, np.nan, te_err)
         ne_y = np.where(inboard_edge, np.nan, ne_y)
+        ne_err = np.where(inboard_edge, np.nan, ne_err)
         if n_inboard_edge:
             logger.info(
                 f"Shot {shot}: dropped {n_inboard_edge} inboard channel readings past "
                 f"rho_tor_norm {MAX_INBOARD_RHO_TOR_NORM:g}"
-            )
-        te_err = branch_disagreement_errors(rho_tor_norm, te_y, te_err, inboard)
-        ne_err = branch_disagreement_errors(rho_tor_norm, ne_y, ne_err, inboard)
-
-        with np.errstate(invalid="ignore"):
-            rho_tor_norm = np.where(
-                rho_tor_norm <= MAX_FIT_RHO_TOR_NORM, rho_tor_norm, np.nan
             )
 
         return ShotFitInput(

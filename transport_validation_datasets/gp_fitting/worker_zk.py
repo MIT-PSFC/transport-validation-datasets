@@ -1,10 +1,9 @@
-"""GP profile fitting with mkgp (Gibbs kernel, tanh-warped length scale).
+"""GP profile fitting worker for the zk method (monotonic mtanh + Student-t log-ratio GP).
 
 Each (shot, time slice) is fit independently, Te and ne each on their own,
-with the kernel's length-scale transition at the configured pedestal location.
-Each variable's fit runs the cleaning pipeline (cleaning.py),
-the GP fit with edge boundary conditions and monotonic-edge repair (gp.py),
-and the nonphysical-fit checks with up to four repairs (quality.py, see _fit_variable).
+using a Cauchy-robust monotonic mtanh physical mean plus an even Matern-5/2
+Student-t GP residual in shifted log-ratio space with rho > 1 zero-value and
+zero-gradient boundary anchors.
 
 Runs standalone on the cluster like so:
 `python -m transport_validation_datasets.gp_fitting.worker_zk input.npz output.npz --num-workers N`
@@ -14,12 +13,10 @@ Ships to the cluster with the worker, must adhere to import rules in gp_fitting/
 
 import os
 import traceback
-from dataclasses import replace
 from functools import partial
 
 # Limit BLAS threads before numpy loads so slice-level multiprocessing
-# (fit_batch num_workers) does not oversubscribe cores
-# mkgp is single-threaded, so one thread per worker is right.
+# (fit_batch num_workers) does not oversubscribe cores.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -30,7 +27,6 @@ from transport_validation_datasets.gp_fitting.batch_io import (  # noqa: E402
     STATUS_CULLED,
     STATUS_FAILED,
     STATUS_OK,
-    STATUS_REPAIRED,
     STATUS_SKIPPED,
     FitAnchors,
     FitBatch,
@@ -44,37 +40,19 @@ from transport_validation_datasets.gp_fitting.worker_base import (  # noqa: E402
     map_slices,
     run_worker_cli,
 )
-from transport_validation_datasets.gp_fitting.zk.cleaning import (  # noqa: E402
-    clean_channels,
-)
 from transport_validation_datasets.gp_fitting.zk.gp import (  # noqa: E402
+    HYP_NAMES,
     fit_profile,
-)
-from transport_validation_datasets.gp_fitting.zk.quality import (  # noqa: E402
-    REPAIR_HALFWIDTH,
-    fit_ignores_data,
-    nonphysical_peak,
 )
 
 # The method's own name for its fit, in the description of every fitted profile
-FIT_DESCRIPTION = "Nonstationary Gibbs Kernel"
+FIT_DESCRIPTION = "Monotonic mtanh + Student-t Log-Ratio GP (Even Matern-5/2)"
 
-# Columns of the hyps diagnostic arrays in this method's outputs.
-# var is the kernel amplitude in the units mkgp fits in:
-# the values and the value anchors less their mean, divided by their largest deviation from it.
-# It is not comparable between slices whose means differ.
-HYP_NAMES = ("var", "l1", "l2", "lw")
+# Re-exported so workflow.py reads it off the worker module
+__all__ = ["FIT_DESCRIPTION", "HYP_NAMES", "fit_batch", "main"]
 
-# Core length-scale floor of the smooth-rescue attempt (see _fit_variable).
-# High enough to force the optimizer out of a short-l1 basin.
-# The attempt is skipped when the variable's l1_max (FitBounds) leaves no range above it.
-SMOOTH_RESCUE_L1_MIN = 0.6
-
-# Amplitude floor of the amplitude-rescue attempt (see _fit_variable).
-# mkgp fits the values less their mean, divided by their largest deviation from it,
-# so a prior amplitude of 1 matches their scale.
-# Collapsed C-Mod Te fits sat at var ~0.3 against ~3 for healthy ones.
-AMPLITUDE_RESCUE_VAR_MIN = 1.0
+# Minimum effective Student-t inlier count required to accept a fitted slice.
+MIN_EFFECTIVE_INLIERS = 5.0
 
 
 def _no_fit(status: int) -> VariableFit:
@@ -97,194 +75,72 @@ def _no_fit(status: int) -> VariableFit:
     )
 
 
-def _attempt_fit(
-    cleaned,
-    x_star,
-    min_points,
-    bounds,
-    pedestal_rho,
-    seed_salt=0,
-):
-    """Fit and rescale one variable of one slice from its cleaned channels, once.
-
-    Args:
-        cleaned: clean_channels' result under these bounds, None when cleaning left nothing.
-        x_star: Target rho grid.
-        min_points: Minimum channels left after cleaning to fit.
-        bounds: The variable's staged bound knobs.
-        pedestal_rho: The kernel's length-scale transition center.
-        seed_salt: Restart seed offset for a reseeded retry (see run_gp).
-
-    Returns:
-        The fit in the data's own units with status STATUS_OK, or None when
-        cleaning left fewer than min_points channels, the GP fit failed,
-        or any of its arrays holds a non-finite value.
-        Negative slopes are physical and kept.
-        The gradient is 0 only where the fit is clipped at 0 (see fit_profile).
-    """
-    if cleaned is None:
-        return None
-    cx, cy, cerr, scale, scaled_anchors = cleaned
-    # The leave-one-out removal can drop up to 30 percent of the channels
-    if cx.size < min_points:
-        return None
-    pf = fit_profile(
-        cx, cy, cerr, x_star, bounds, scaled_anchors, pedestal_rho, seed_salt=seed_salt
-    )
-    if pf is None:
-        return None
-    arrays = (pf.fit, pf.std, pf.latent_std, pf.grad, pf.grad_std)
-    if not all(np.isfinite(array).all() for array in arrays):
-        return None
-    return VariableFit(
-        fit=pf.fit * scale,
-        std=pf.std * scale,
-        latent_std=pf.latent_std * scale,
-        grad=pf.grad * scale,
-        grad_std=pf.grad_std * scale,
-        hyps=pf.hyps,
-        status=STATUS_OK,
-        capped=pf.capped,
-    )
-
-
-def _fit_problems(y_out, x_star, cleaned):
-    """Run the nonphysical-fit checks on one fitted slice.
-
-    The fit is judged against the channels it was fit to.
-    Channels dropped by the leave-one-out screen are left out,
-    so an outlier the fit rightly ignores cannot flag it.
-
-    Args:
-        y_out: Fitted profile in the data's own units.
-        x_star: rho grid of the fit.
-        cleaned: Result of clean_channels the fit was made from.
-
-    Returns:
-        (peak_rho, biased): the nonphysical peak location or None, and whether
-        the fit ignores its innermost cleaned channels (only checked when there is no
-        peak - a peak's repair comes first).
-    """
-    x_cleaned, y_cleaned_scaled, err_cleaned_scaled, scale, _ = cleaned
-    y_cleaned = y_cleaned_scaled * scale
-    err_cleaned = err_cleaned_scaled * scale
-    peak = nonphysical_peak(y_out, x_star, x_cleaned, y_cleaned, err_cleaned)
-    biased = peak is None and fit_ignores_data(
-        x_cleaned, y_cleaned, err_cleaned, x_star, y_out
-    )
-    return peak, biased
-
-
 def _fit_variable(
     x: np.ndarray,
     y: np.ndarray,
     err: np.ndarray,
     x_star: np.ndarray,
     min_points: int,
-    scale_per_slice: bool,
     bounds: FitBounds,
     anchors: FitAnchors,
-    pedestal_rho: float,
+    pedestal_rho_tor_norm: float = 1.0,
 ) -> VariableFit:
-    """Fit one variable of one time slice, with up to four repairs.
-
-    1: Fit the variable.
-    2: If nonphysical or failed, retry from a fresh restart seed
-    (repair a: a borderline slice sits between two near-equal LML basins and the input-hashed seed picks one,
-    so a different, still deterministic draw can land the healthy basin).
-    3: If still nonphysical, retry with the core length scale floored at SMOOTH_RESCUE_L1_MIN
-    (repair b: the LML can prefer a short-l1 basin that explains mid-profile wiggles
-    by sacrificing the innermost channel cluster,
-    and the floor forces the smooth basin, which the checks then judge like any other fit).
-    Skipped when the variable's l1 range does not reach above the floor.
-    4: If still nonphysical, retry with the amplitude floored at AMPLITUDE_RESCUE_VAR_MIN
-    (repair c: the LML can prefer a small amplitude that treats a sparse, noisy core as noise
-    and leaves the fit far below it,
-    and the floor forces an amplitude on the scale of the data).
-    5: If still nonphysical with a peak over droppable channels, refit without them
-    (repair d: a stray point or a miscalibrated block).
-    6: A peak where there is no data to drop is extrapolation ringing,
-    and a biased fit with no peak has no channel subset that repairs it. Both get culled.
+    """Fit one variable of one time slice.
 
     Args:
-        x: Channel rho positions.
+        x: Channel rho_tor_norm positions.
         y: Channel values, NaN where invalid.
         err: Channel errors.
-        x_star: Target rho grid.
-        min_points: Minimum valid channels to attempt a fit.
-        scale_per_slice: Normalize by the cleaned slice max before fitting.
-        bounds: The variable's staged bound knobs.
-        anchors: The variable's anchors, in the data's own units.
-        pedestal_rho: The kernel's length-scale transition center.
+        x_star: Target rho_tor_norm grid.
+        min_points: Minimum valid positive channels required to fit.
+        bounds: The variable's staged bound knobs (l1_min and l1_max bound residual length scale).
+        anchors: The variable's boundary anchors, in fit units.
+        pedestal_rho_tor_norm: Nominal pedestal/separatrix location used to seed mtanh x_ped.
 
     Returns:
-        The variable's fit with its STATUS_* code,
-        the arrays None for skipped, failed, and culled slices.
+        The variable's fit with its STATUS_* code.
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     err = np.asarray(err, dtype=float)
 
-    valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(err)
+    with np.errstate(invalid="ignore"):
+        valid = (
+            np.isfinite(x)
+            & np.isfinite(y)
+            & np.isfinite(err)
+            & (x >= 0.0)
+            & (y > 0.0)
+            & (err > 0.0)
+        )
     if int(valid.sum()) < min_points:
         return _no_fit(STATUS_SKIPPED)
 
-    # The attempt ladder: as staged, then a fresh restart draw (repair a),
-    # then the smooth basin (repair b), then the amplitude floor (repair c).
-    # The first clean fit returns, and the last flagged fit feeds the channel-drop repair below.
-    attempts = [(0, bounds), (1, bounds)]
-    if bounds.l1_min < SMOOTH_RESCUE_L1_MIN < bounds.l1_max:
-        attempts.append((1, replace(bounds, l1_min=SMOOTH_RESCUE_L1_MIN)))
-    if bounds.var_min < AMPLITUDE_RESCUE_VAR_MIN:
-        attempts.append((1, replace(bounds, var_min=AMPLITUDE_RESCUE_VAR_MIN)))
-
-    last_flagged = None
-    # Cleaning reads the bounds but not the seed, so each distinct bounds is cleaned once
-    cleaned_by_bounds = {}
-    for n_attempt, (seed_salt, attempt_bounds) in enumerate(attempts):
-        if attempt_bounds not in cleaned_by_bounds:
-            cleaned_by_bounds[attempt_bounds] = clean_channels(
-                x, y, err, attempt_bounds, anchors, pedestal_rho, scale_per_slice
-            )
-        cleaned = cleaned_by_bounds[attempt_bounds]
-        result = _attempt_fit(
-            cleaned,
-            x_star,
-            min_points,
-            attempt_bounds,
-            pedestal_rho,
-            seed_salt=seed_salt,
-        )
-        if result is None:
-            continue
-        peak, biased = _fit_problems(result.fit, x_star, cleaned)
-        if peak is None and not biased:
-            status = STATUS_OK if n_attempt == 0 else STATUS_REPAIRED
-            return replace(result, status=status)
-        last_flagged = (peak, biased)
-
-    if last_flagged is None:
+    pf = fit_profile(
+        x[valid],
+        y[valid],
+        err[valid],
+        x_star,
+        bounds,
+        anchors,
+        pedestal_rho_tor_norm=pedestal_rho_tor_norm,
+    )
+    if pf is None:
         return _no_fit(STATUS_FAILED)
-    peak, biased = last_flagged
-
-    # Repair d: drop the channels under the nonphysical peak and refit once.
-    if peak is None:
+    arrays = (pf.fit, pf.std, pf.latent_std, pf.grad, pf.grad_std)
+    if not all(np.isfinite(array).all() for array in arrays):
+        return _no_fit(STATUS_FAILED)
+    if pf.n_eff < min(MIN_EFFECTIVE_INLIERS, 0.8 * float(min_points)):
         return _no_fit(STATUS_CULLED)
-    drop = valid & (np.abs(x - peak) <= REPAIR_HALFWIDTH)
-    if not drop.any():
-        return _no_fit(STATUS_CULLED)
-    y = np.where(drop, np.nan, y)
-    still_valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(err)
-    if int(still_valid.sum()) < min_points:
-        return _no_fit(STATUS_CULLED)
-    cleaned = clean_channels(x, y, err, bounds, anchors, pedestal_rho, scale_per_slice)
-    result = _attempt_fit(cleaned, x_star, min_points, bounds, pedestal_rho)
-    if result is None:
-        return _no_fit(STATUS_CULLED)
-    peak, biased = _fit_problems(result.fit, x_star, cleaned)
-    if peak is not None or biased:
-        return _no_fit(STATUS_CULLED)
-    return replace(result, status=STATUS_REPAIRED)
+    return VariableFit(
+        fit=pf.fit,
+        std=pf.std,
+        latent_std=pf.latent_std,
+        grad=pf.grad,
+        grad_std=pf.grad_std,
+        hyps=pf.hyps,
+        status=STATUS_OK,
+    )
 
 
 def _fit_slice(task: SliceTask, guarded: bool) -> SliceResult:
@@ -292,7 +148,7 @@ def _fit_slice(task: SliceTask, guarded: bool) -> SliceResult:
 
     Args:
         task: The slice's channel data and fit settings.
-        guarded: Mark a variable whose fit raises as STATUS_FAILED, instead of raising (_fit_task_variable).
+        guarded: Mark a variable whose fit raises as STATUS_FAILED, instead of raising.
 
     Returns:
         Both variables' fits for the slice.
@@ -319,7 +175,6 @@ def _fit_task_variable(task: SliceTask, var: str, guarded: bool) -> VariableFit:
         getattr(task, f"{var}_err"),
         task.x_star,
         task.min_points,
-        task.scale_per_slice,
         getattr(task, f"{var}_bounds"),
         getattr(task, f"{var}_anchors"),
         task.pedestal_rho_tor_norm,
@@ -338,16 +193,7 @@ def _fit_task_variable(task: SliceTask, var: str, guarded: bool) -> VariableFit:
 
 
 def fit_batch(batch: FitBatch, num_workers: int = 1) -> dict[int, ShotFitOutput]:
-    """Fit every (shot, time slice) in the batch with the mkgp method.
-
-    Hyperparameters are optimized for each individual slice, since plasma
-    conditions (and thus profile shapes) change over the course of a shot.
-    Slices are fit serially (num_workers <= 1) or across worker processes.
-    mkgp fits are single-threaded,
-    so parallelism comes only from the slice-level pool (BLAS threads are pinned at module top).
-    In a pool a variable whose fit raises is marked STATUS_FAILED,
-    since the pool would re-raise the error and lose every other slice's fit.
-    A serial run, the local one, raises where the error happened, so a debugger stops there.
+    """Fit every (shot, time slice) in the batch with the zk Student-t GP method.
 
     Args:
         batch: Staged batch inputs.
@@ -361,7 +207,7 @@ def fit_batch(batch: FitBatch, num_workers: int = 1) -> dict[int, ShotFitOutput]
 
 
 def main(argv: list[str] | None = None):
-    """Run the mkgp worker CLI: input.npz output.npz --num-workers N.
+    """Run the zk worker CLI: input.npz output.npz --num-workers N.
 
     Args:
         argv: Command-line arguments, None uses sys.argv.

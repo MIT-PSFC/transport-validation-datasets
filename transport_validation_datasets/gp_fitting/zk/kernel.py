@@ -1,130 +1,141 @@
-"""mkgp kernel construction for the zk method.
+"""Even Matern-5/2 kernel with exact value and derivative covariance blocks.
 
-The kernel is a Gibbs kernel whose length scale follows a tanh warp,
-long in the core and short across the pedestal.
-The transition is centred on the configured pedestal location (DeviceSettings.pedestal_rho_tor_norm),
-a constant of the warp, never optimized.
+Symmetrizing the stationary Matern-5/2 kernel across rho = 0,
+
+    K(x, y) = 0.5 * sf^2 * [k0((x - y) / ell) + k0((x + y) / ell)],
+
+guarantees positive definiteness, C^2 sample paths (smooth profiles with continuous
+first derivatives), and exact axis symmetry f'(0) = 0 with Var(f'(0)) = 0 without
+a singular derivative observation at the magnetic axis.
+
+Ships to the cluster with the worker, must adhere to import rules in gp_fitting/__init__.py.
 """
 
-import hashlib
-
 import numpy as np
-from mkgp.core.kernels import Gibbs_Kernel, Tanh_WarpingFunction
 
-from transport_validation_datasets.gp_fitting.batch_io import FitBounds
-
-# Hyperparameters, order [var, l1, l2, lw]:
-# amplitude, in the units mkgp fits in (the values less their mean, divided by their largest deviation from it),
-# core (small-rho) length scale,
-# edge (large-rho) length scale,
-# and tanh transition width.
-# The likelihood often has two basins, a long core scale and a short one,
-# so the optimizer starts once from each and keeps the better one.
-# mkgp clips a start outside the bounds (bounds_for) onto them.
-HYP_START = np.array([2.0, 0.8, 0.4, 0.1])
-HYP_START_SHORT_CORE = np.array([2.0, 0.3, 0.5, 0.2])
-# A hyperparameter within this fraction of its log10 range of a bound counts as pinned (pinned_hyperparams).
-# 2 percent of the range tells a bound-hugging fit from an interior optimum
-# that happens to converge near a bound.
-PINNED_MARGIN_LOG10_FRACTION = 0.02
+SQRT5 = float(np.sqrt(5.0))
 
 
-def build_kernel(
-    pedestal_rho: float, hyperparams: np.ndarray | None = None
-) -> Gibbs_Kernel:
-    """Build the Gibbs kernel with mkgp's tanh warp.
-
-    Bound enforcement is turned on for both the kernel and its warp.
-    mkgp's gradient-ascent optimizer never clamps to kbounds, so without this the
-    hyperparameters can become a degenerate "all noise" fit
-    (amplitude -> 0, edge length scale -> inf, profile pulled to ~0).
-    The kernel copies the warp with its enforce flag, and set_kernel copies the kernel the same way.
+def _m52_0(d: np.ndarray) -> np.ndarray:
+    """Evaluate unit-scale Matern-5/2 kernel k0(d).
 
     Args:
-        pedestal_rho: The warp's transition center.
-        hyperparams: [var, l1, l2, lw] to build at, None uses HYP_START.
+        d: Scaled coordinate difference.
 
     Returns:
-        The kernel, ready for GaussianProcess.set_kernel.
+        Kernel value k0(d).
     """
-    hyps = HYP_START if hyperparams is None else np.asarray(hyperparams, dtype=float)
-    var, l1, l2, lw = hyps
-    warp = Tanh_WarpingFunction(l1, l2, lw, x0=pedestal_rho)
-    warp.enforce_bounds(True)
-    kernel = Gibbs_Kernel(var, wfunc=warp)
-    kernel.enforce_bounds(True)
-    return kernel
+    s = SQRT5 * np.abs(d)
+    return (1.0 + s + (s * s) / 3.0) * np.exp(-s)
 
 
-def bounds_for(fit_bounds: FitBounds) -> np.ndarray:
-    """Build the optimizer bounds of [var, l1, l2, lw].
-
-    var and l1 take the variable's staged knobs.
-    The var bounds apply in the units mkgp fits in,
-    the values less their mean, divided by their largest deviation from it.
-    l2 runs 0.05-0.5 and lw 0.05-0.2 for every variable.
-    The optimizer draws its random restarts uniform in log10 between the bounds.
+def _m52_1(d: np.ndarray) -> np.ndarray:
+    """Evaluate first derivative d/dd of the unit-scale Matern-5/2 kernel.
 
     Args:
-        fit_bounds: The variable's staged bound knobs.
+        d: Scaled coordinate difference.
 
     Returns:
-        (2, 4) array of [lower, upper] hyperparameter bounds.
+        First derivative k0'(d).
     """
-    lower = [fit_bounds.var_min, fit_bounds.l1_min, 0.05, 0.05]
-    upper = [fit_bounds.var_max, fit_bounds.l1_max, 0.5, 0.2]
-    return np.array([lower, upper], dtype=float)
+    s = SQRT5 * np.abs(d)
+    return -(5.0 / 3.0) * d * (1.0 + s) * np.exp(-s)
 
 
-def pinned_hyperparams(hyps: np.ndarray, kbounds: np.ndarray) -> bool:
-    """Check whether the optimizer pushed a hyperparameter to its bound.
-
-    Flags only pins a differently-seeded restart could plausibly escape.
-    Bound enforcement (build_kernel) keeps a bad restart out of the degenerate
-    collapse mkgp is prone to (amplitude -> 0, edge scale -> infinity).
-    A hyperparameter still sitting at that bound after optimization means the
-    search ran out of room rather than converging, so run_gp retries from a
-    different restart.
-
-    The ceilings of l1, l2, and lw are excluded, because a retry typically ends up on them again.
-    They are regularization (see bounds_for), and most fits rest on them.
-
-    The margin (PINNED_MARGIN_LOG10_FRACTION) is measured in log10 space, matching how restarts are drawn.
-    var spans about 3 decades, so a fraction of the raw range is huge in log
-    terms and would flag converged interior optima as pinned.
+def _m52_2(d: np.ndarray) -> np.ndarray:
+    """Evaluate second derivative d^2/dd^2 of the unit-scale Matern-5/2 kernel.
 
     Args:
-        hyps: Fitted [var, l1, l2, lw].
-        kbounds: (2, 4) bounds the fit ran under.
+        d: Scaled coordinate difference.
 
     Returns:
-        True if any escapable hyperparameter sits at its bound.
+        Second derivative k0''(d).
     """
-    lo, hi = kbounds[0], kbounds[1]
-    log_lo, log_hi, log_hyps = np.log10(lo), np.log10(hi), np.log10(hyps)
-    margin = PINNED_MARGIN_LOG10_FRACTION * (log_hi - log_lo)
-    pinned_lo = log_hyps <= log_lo + margin
-    pinned_hi = log_hyps >= log_hi - margin
-    pinned_hi[1:] = False  # length-scale ceilings
-    return bool((pinned_lo | pinned_hi).any())
+    s = SQRT5 * np.abs(d)
+    return (5.0 / 3.0) * (s * s - s - 1.0) * np.exp(-s)
 
 
-def deterministic_seed(*arrays: np.ndarray, salt: int = 0) -> int:
-    """Derive a stable RNG seed from the fit's own input data.
-
-    Hashing the fit's own inputs makes every fit reproducible
-    regardless of how the batch happens to be scheduled.
+def even_m52_joint_covariance(
+    x_val: np.ndarray, x_grad: np.ndarray, sf2: float, ell: float
+) -> np.ndarray:
+    """Build the joint covariance matrix for value and gradient observations.
 
     Args:
-        *arrays: The fit's input arrays, hashed as float64 bytes.
-        salt: Distinguishes retry attempts on the same input.
+        x_val: (n_v,) radial positions of value observations.
+        x_grad: (n_g,) radial positions of first-derivative observations.
+        sf2: Squared kernel amplitude.
+        ell: Kernel length scale in rho_tor_norm.
 
     Returns:
-        32-bit seed for np.random.seed
-
+        (n_v + n_g, n_v + n_g) symmetric positive-semidefinite covariance matrix.
     """
-    h = hashlib.sha256()
-    for arr in arrays:
-        h.update(np.ascontiguousarray(arr, dtype=np.float64).tobytes())
-    h.update(int(salt).to_bytes(8, "little", signed=True))
-    return int(h.hexdigest()[:8], 16)
+    inv_l = 1.0 / ell
+    uv = np.asarray(x_val, dtype=float) * inv_l
+    ug = np.asarray(x_grad, dtype=float) * inv_l
+
+    dm_vv = uv[:, None] - uv[None, :]
+    dp_vv = uv[:, None] + uv[None, :]
+    k_vv = 0.5 * sf2 * (_m52_0(dm_vv) + _m52_0(dp_vv))
+    if ug.size == 0:
+        return k_vv
+
+    dm_gv = ug[:, None] - uv[None, :]
+    dp_gv = ug[:, None] + uv[None, :]
+    k_gv = 0.5 * sf2 * inv_l * (_m52_1(dm_gv) + _m52_1(dp_gv))
+
+    dm_gg = ug[:, None] - ug[None, :]
+    dp_gg = ug[:, None] + ug[None, :]
+    k_gg = 0.5 * sf2 * (inv_l * inv_l) * (-_m52_2(dm_gg) + _m52_2(dp_gg))
+    return np.block([[k_vv, k_gv.T], [k_gv, k_gg]])
+
+
+def even_m52_predict_blocks(
+    x_star: np.ndarray,
+    x_val: np.ndarray,
+    x_grad: np.ndarray,
+    sf2: float,
+    ell: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build prediction cross-covariances and prior diagonals on x_star.
+
+    Args:
+        x_star: (n_s,) evaluation radial grid.
+        x_val: (n_v,) training value observation positions.
+        x_grad: (n_g,) training gradient observation positions.
+        sf2: Squared kernel amplitude.
+        ell: Kernel length scale in rho_tor_norm.
+
+    Returns:
+        Tuple (k_star, dk_star, k_ss_diag, dk_ss_diag, d2k_ss_diag):
+        cross-covariance for values (n_s, n_v + n_g),
+        cross-covariance for derivatives (n_s, n_v + n_g),
+        prior value variance diagonal (n_s,),
+        prior value-derivative cross-covariance diagonal (n_s,),
+        and prior derivative variance diagonal (n_s,).
+    """
+    inv_l = 1.0 / ell
+    us = np.asarray(x_star, dtype=float) * inv_l
+    uv = np.asarray(x_val, dtype=float) * inv_l
+    ug = np.asarray(x_grad, dtype=float) * inv_l
+
+    dm_sv = us[:, None] - uv[None, :]
+    dp_sv = us[:, None] + uv[None, :]
+    k_sv = 0.5 * sf2 * (_m52_0(dm_sv) + _m52_0(dp_sv))
+    dk_sv = 0.5 * sf2 * inv_l * (_m52_1(dm_sv) + _m52_1(dp_sv))
+
+    if ug.size > 0:
+        dm_sg = us[:, None] - ug[None, :]
+        dp_sg = us[:, None] + ug[None, :]
+        k_sg = 0.5 * sf2 * inv_l * (-_m52_1(dm_sg) + _m52_1(dp_sg))
+        dk_sg = 0.5 * sf2 * (inv_l * inv_l) * (-_m52_2(dm_sg) + _m52_2(dp_sg))
+        k_star = np.hstack([k_sv, k_sg])
+        dk_star = np.hstack([dk_sv, dk_sg])
+    else:
+        k_star = k_sv
+        dk_star = dk_sv
+
+    two_us = 2.0 * us
+    k_ss_diag = 0.5 * sf2 * (1.0 + _m52_0(two_us))
+    dk_ss_diag = 0.5 * sf2 * inv_l * _m52_1(two_us)
+    d2k_ss_diag = 0.5 * sf2 * (inv_l * inv_l) * ((5.0 / 3.0) + _m52_2(two_us))
+    return k_star, dk_star, k_ss_diag, dk_ss_diag, d2k_ss_diag

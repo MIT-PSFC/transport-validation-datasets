@@ -14,8 +14,11 @@ from loguru import logger
 from transport_validation_datasets import EPISODE_DIM, TIME_COORD, TIME_DIM
 from transport_validation_datasets.cleaning import (
     CORE_COVERAGE_RHO_TOR_NORM,
+    EDGE_COVERAGE_RHO_TOR_NORM,
     MAX_FIT_RHO_TOR_NORM,
+    MAX_INTERIOR_GAP_RHO_TOR_NORM,
     clean_fit_rows,
+    drop_poor_coverage_rows,
     drop_rows_without_core,
     low_side_channels,
 )
@@ -142,6 +145,7 @@ FIT_SETTING_NAMES = {
     "pedestal_rho_tor_norm": "pedestal location",
     "x_star": "fit grid",
     "error_floors": "error floors",
+    "coverage_limits": "radial coverage limits",
 }
 
 # Per-slice fit statuses that count as a usable profile, see gp_fitting.batch_io.
@@ -178,7 +182,7 @@ class DeviceSettings:
     Attributes:
         sol_extension: How the Thomson channel mapping continues Phi_N outside the LCFS
         pedestal_rho_tor_norm: Pedestal location, fixed for every slice of Te and ne.
-            zk places its kernel's length-scale transition there, akho its mtanh.
+            zk seeds its mtanh pedestal centre from it, akho centres its mtanh there.
         te_value_anchors: Rows of [rho_tor_norm, Te, error].
         te_grad_anchors: Rows of [rho_tor_norm, dTe/drho_tor_norm, error].
         ne_value_anchors: Rows of [rho_tor_norm, ne, error].
@@ -431,12 +435,14 @@ class DataWorkflow(ABC):
 
     # GP fit staging knobs
     fit_rho_tor_norm = np.linspace(0.0, 1.6, 81)
-    fit_min_points = 10
+    fit_min_points = 6
     fit_core_coverage_rho_tor_norm = CORE_COVERAGE_RHO_TOR_NORM
+    fit_edge_coverage_rho_tor_norm = EDGE_COVERAGE_RHO_TOR_NORM
+    fit_max_interior_gap = MAX_INTERIOR_GAP_RHO_TOR_NORM
     fit_scale_per_slice = True
     fit_bounds = default_fit_bounds()
     # Per fit variable (fraction, floor) the device raises its Thomson error bars to, in the fit units,
-    # applied in prepare_fit_input (cleaning.floor_errors), empty for none
+    # optional per-variable (fraction, floor) staged metadata, empty for none
     error_floors: dict[str, tuple[float, float]] = {}
 
     # The fit methods (gp_fitting.registry) this device's profiles may be fit with, the first the default.
@@ -1411,7 +1417,8 @@ class DataWorkflow(ABC):
         so an edited shotlist never quietly reuses fits made for other windows.
         Every shot's per-sample rows go through cleaning.clean_fit_rows before any window pools them
         (skipped for prefit_profiles, which are not raw readings),
-        and its staged rows through cleaning.drop_rows_without_core after.
+        and its staged rows through cleaning.drop_poor_coverage_rows after
+        (or cleaning.drop_rows_without_core for prefit_profiles).
         A shot whose prepare_fit_input returns None or nothing fittable, or that cleaning leaves nothing fittable,
         is recorded as failed and skipped on later runs.
         A shot with no Thomson sample inside its windows is only logged, the windows may be different next run.
@@ -1456,9 +1463,18 @@ class DataWorkflow(ABC):
                 fit_input = self._apply_windows(shot, fit_input)
                 if fit_input is None:
                     continue
-                shot_inputs[shot] = drop_rows_without_core(
-                    fit_input, shot, self.fit_core_coverage_rho_tor_norm
-                )
+                if self.prefit_profiles:
+                    shot_inputs[shot] = drop_rows_without_core(
+                        fit_input, shot, self.fit_core_coverage_rho_tor_norm
+                    )
+                else:
+                    shot_inputs[shot] = drop_poor_coverage_rows(
+                        fit_input,
+                        shot,
+                        self.fit_core_coverage_rho_tor_norm,
+                        self.fit_edge_coverage_rho_tor_norm,
+                        self.fit_max_interior_gap,
+                    )
             if not shot_inputs:
                 continue
             pack_fit_batch(in_path, self._fit_batch(shot_inputs))
@@ -1520,6 +1536,11 @@ class DataWorkflow(ABC):
             sol_extension=self.settings.sol_extension,
             fit_mode=self.fit_mode,
             error_floors=self.error_floors,
+            coverage_limits=(
+                self.fit_core_coverage_rho_tor_norm,
+                self.fit_edge_coverage_rho_tor_norm,
+                self.fit_max_interior_gap,
+            ),
         )
 
     def _check_batch(self, in_path: Path, batch_id: str):
@@ -2710,7 +2731,7 @@ class DataWorkflow(ABC):
             filters (every threshold the unprocessed and stack stages applied),
             and fit_settings (the staging knobs the fits were made with,
             including the full fit grid the rho_tor_norm coordinate of the store is cut from,
-            and the shared constants of the Thomson mapping and of the core coverage screen).
+            and the shared constants of the Thomson mapping and radial coverage gates).
         """
         unprocessed_filters = self.unprocessed_filter_settings()
         filters = {
@@ -2737,6 +2758,8 @@ class DataWorkflow(ABC):
                     "power_smoothing_window": POWER_SMOOTHING_WINDOW,
                     "poloidal_energy_rate_window": POLOIDAL_ENERGY_RATE_WINDOW,
                     "core_coverage_rho_tor_norm": self.fit_core_coverage_rho_tor_norm,
+                    "edge_coverage_rho_tor_norm": self.fit_edge_coverage_rho_tor_norm,
+                    "max_interior_gap": self.fit_max_interior_gap,
                     "max_fit_rho_tor_norm": MAX_FIT_RHO_TOR_NORM,
                     "eq_match_max_periods": EQ_MATCH_MAX_PERIODS,
                     "private_flux_margin": PRIVATE_FLUX_MARGIN,

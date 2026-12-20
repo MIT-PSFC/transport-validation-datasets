@@ -1,27 +1,19 @@
-"""Channel screens shared by every fit method, run when the fit batches are staged.
+"""Minimal physics sanity, radial coverage, and flux-function screens for fit staging.
 
-clean_fit_rows judges each Thomson sample on its own, before time windows restrict or pool the rows.
-Judged in a pooled window, a channel that misfires in several samples
-finds its own other readings as neighbours and survives.
-The screens compare a channel only with its radial neighbours in the same sample and are scale-free,
-so they run on the staged units, before any worker normalizes.
+clean_fit_rows runs once per shot on raw Thomson samples (skipped for prefit_profiles):
+1. Drop readings outside 0 <= rho_tor_norm <= MAX_FIT_RHO_TOR_NORM (1.1).
+2. Drop non-positive or degenerate readings (y <= MIN_READING_VALUE, err <= MIN_READING_ERROR,
+   or err > MAX_RELATIVE_ERROR * y), dropping both Te and ne of any flagged channel
+   (drop_in_both) since Thomson measures both from one spectrum.
+3. Apply the universal physical minimum relative error floor (MIN_RELATIVE_ERROR_FLOOR = 2%).
 
-1. flag error-bar outliers (isolated huge-error channels), then spikes (neighbour-disagreement test),
-   in Te and in ne, each judged on its own readings
-2. drop both the Te and the ne reading of every channel flagged in either,
-   since Thomson scattering measures the two together from one spectrum
+drop_poor_coverage_rows then empties any staged slice lacking core coverage
+(rho_min > 0.10), edge coverage (rho_max < 0.80), or spanning an interior gap
+larger than MAX_INTERIOR_GAP_RHO_TOR_NORM (0.30).
 
-drop_rows_without_core then judges each row as it is staged, after the windows,
-since it asks what one fit will see: a variable with no channel in the core is not fit at all.
-
-The rest are for a device to call from its prepare_fit_input, on its own staged units.
-relative_dips flags dead readings,
-drop_broken_channels flags the channels biased all shot (C-Mod)
-and persistently_low_channels flags those reading low all shot (TCV).
-drop_huge_error_readings drops readings whose error dwarfs their value.
-A chord that crosses the magnetic axis samples each flux surface twice,
-on two branches (MAST inboard and outboard, TCV below and above the axis).
-low_side_channels splits them and branch_disagreement_errors inflates the errors where they disagree.
+low_side_channels and drop_non_flux_function_slices support two-branch chords (MAST),
+dropping slices where inboard and outboard branches disagree systematically across
+rho_tor_norm in [0.15, 0.80] by more than MAX_BRANCH_DISAGREEMENT_CORE of the core value.
 """
 
 from dataclasses import replace
@@ -31,112 +23,25 @@ from loguru import logger
 
 from transport_validation_datasets.gp_fitting.batch_io import ShotFitInput
 
-# An isolated channel whose error bar is many times its neighbours' slackens the fit around it,
-# since akho's error kernel smooths error bars in rho_tor_norm.
-# Compared on absolute errors, so the large relative errors of low SOL readings do not trip it.
-ERR_OUTLIER_FACTOR = 5.0
-ERR_OUTLIER_HALFWIDTH = 0.1
-ERR_OUTLIER_MIN_NEIGHBORS = 3
-
-# Combined-sigma windows of the spike screen, see _isolated_spikes.
-SPIKE_SIGMA_NEIGHBOR = 2.0
-SPIKE_SIGMA_LOCAL = 3.0
-
-# A row whose innermost valid channel of a variable sits outside this has nothing to pin the core,
-# so its fit is an extrapolation (akho reached ne 25e20 m^-3 on C-Mod 1030516024).
-# It skips ~1 percent of C-Mod rows and ~half of MAST's, whose chord passes above the axis.
-CORE_COVERAGE_RHO_TOR_NORM = 0.15
-
-# A reading under DIP_RATIO times both its rho neighbours is a dead or misfired channel,
-# which the spike screen misses in a pedestal, where the neighbours disagree.
-DIP_RATIO = 0.35
-DIP_RHO_TOR_NORM_MAX = 0.97
-
-# drop_broken_channels: slices with at least BROKEN_MIN_VALID_CHANNELS valid channels count.
-# A channel is broken when the median of its neighbour z-scores is at least BROKEN_Z_MEDIAN_MIN
-# with BROKEN_SAME_SIDE_FRACTION of its slices on that side, over at least BROKEN_MIN_SLICES slices.
-BROKEN_MIN_VALID_CHANNELS = 5
-BROKEN_MIN_SLICES = 10
-BROKEN_Z_MEDIAN_MIN = 3.5
-BROKEN_SAME_SIDE_FRACTION = 0.9
-
-# A reading whose error is larger than this times its value carries no information, see drop_huge_error_readings
-MAX_RELATIVE_ERROR = 1.0
-
-# Channels this far outside the separatrix sit in the far SOL,
-# where mapping through a magnetics-only reconstruction is not trustworthy, so they are not fit.
+# Minimal physics sanity limits on staged Thomson readings (in fit units: Te [keV], ne [1e20 m^-3]).
 MAX_FIT_RHO_TOR_NORM = 1.1
+MIN_READING_VALUE = 1e-3
+MIN_READING_ERROR = 1e-3
+MAX_RELATIVE_ERROR = 1.0
+MIN_RELATIVE_ERROR_FLOOR = 0.02
 
-# Where the two branches of a chord disagree (profiles off flux surfaces, an imprecise reconstruction),
-# half the local disagreement is added in quadrature to the error of each channel, see branch_disagreement_errors.
-# The disagreement is against the other branch interpolated between channels at most BRANCH_MAX_GAP apart,
-# its median taken over both branches within BRANCH_SMOOTH_HALFWIDTH (at least BRANCH_MIN_CHANNELS).
-BRANCH_MAX_GAP = 0.08
-BRANCH_SMOOTH_HALFWIDTH = 0.05
-BRANCH_MIN_CHANNELS = 3
+# Radial coverage gates applied to staged slices.
+CORE_COVERAGE_RHO_TOR_NORM = 0.10
+EDGE_COVERAGE_RHO_TOR_NORM = 0.80
+MAX_INTERIOR_GAP_RHO_TOR_NORM = 0.30
+_INTERIOR_GAP_RHO_MAX = 1.05
 
-# A channel reading far under its rho neighbours for most of a shot is broken for the shot, see persistently_low_channels.
-# Calibrated on 45 TCV shots (64529 loses six upper ne channels at 0.06-0.57 of their neighbours).
-# Only low channels are judged, a high test would flag the neighbours a low channel drags down.
-PERSISTENT_HALFWIDTH = 0.05
-PERSISTENT_RHO_MAX = 0.95
-PERSISTENT_LOW_RATIO = 0.6
-PERSISTENT_MIN_FRACTION = 0.5
-PERSISTENT_MIN_SLICES = 10
-PERSISTENT_MIN_NEIGHBOURS = 3
-
-
-def clean_fit_rows(fit_input: ShotFitInput, shot: int) -> ShotFitInput:
-    """Run the shared screens on every Thomson sample of one shot, for Te and ne.
-
-    Thomson scattering measures Te and ne together, from the spectrum of one laser pulse in one channel,
-    so a channel flagged in either variable loses both readings in that sample.
-
-    Args:
-        fit_input: The shot's per-sample fit input, as prepare_fit_input built it.
-        shot: Shot number, for the log line.
-
-    Returns:
-        The fit input with the dropped readings NaN in te_y and ne_y.
-    """
-    te_error_outliers, te_spikes = _screen_rows(
-        fit_input.x, fit_input.te_y, fit_input.te_err
-    )
-    ne_error_outliers, ne_spikes = _screen_rows(
-        fit_input.x, fit_input.ne_y, fit_input.ne_err
-    )
-    te_flagged = te_error_outliers | te_spikes
-    ne_flagged = ne_error_outliers | ne_spikes
-    te_y, ne_y, n_te_taken, n_ne_taken = drop_in_both(
-        fit_input.te_y, fit_input.ne_y, te_flagged, ne_flagged
-    )
-    if te_flagged.any() or ne_flagged.any():
-        logger.info(
-            f"Shot {shot}: cleaning dropped "
-            f"te {int(te_error_outliers.sum())} error outliers and {int(te_spikes.sum())} spikes, "
-            f"ne {int(ne_error_outliers.sum())} error outliers and {int(ne_spikes.sum())} spikes, "
-            f"and with them {n_te_taken} te and {n_ne_taken} ne readings of the same channels"
-        )
-    return replace(fit_input, te_y=te_y, ne_y=ne_y)
-
-
-def floor_errors(
-    values: np.ndarray, errors: np.ndarray, fraction: float, floor: float
-) -> np.ndarray:
-    """Error bars raised to a fraction of the reading's magnitude, and to an absolute floor.
-
-    Args:
-        values: The readings.
-        errors: Their error bars.
-        fraction: Smallest error as a fraction of |reading|.
-        floor: Smallest error, in the readings' units.
-
-    Returns:
-        The floored error bars.
-    """
-    relative_floor = fraction * np.abs(values)
-    error_floor = np.maximum(relative_floor, floor)
-    return np.maximum(errors, error_floor)
+# MAST flux-function check: drop entire slice if median inboard-vs-outboard bin disagreement
+# across rho in [0.15, 0.80] exceeds this fraction of the core value in either Te or ne.
+MAX_BRANCH_DISAGREEMENT_CORE = 0.20
+_BRANCH_BIN_EDGES = np.linspace(0.15, 0.80, 6)
+_BRANCH_MIN_POINTS_PER_BIN = 2
+_BRANCH_MIN_OVERLAP_BINS = 2
 
 
 def drop_in_both(
@@ -144,17 +49,17 @@ def drop_in_both(
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Drop both readings of every channel a screen dropped in either Te or ne.
 
-    Thomson scattering measures Te and ne together, from the spectrum of one laser pulse in one channel,
-    so a reading a screen rejects in one variable condemns the other in the same sample.
+    Thomson scattering measures Te and ne together from one laser-pulse spectrum,
+    so an invalid reading in one variable condemns the paired reading in the same sample.
 
     Args:
         te_y: (n_t, n_ch) Te readings.
         ne_y: (n_t, n_ch) ne readings.
-        te_dropped: (n_t, n_ch) mask of the Te readings a screen dropped.
-        ne_dropped: (n_t, n_ch) mask of the ne readings a screen dropped.
+        te_dropped: (n_t, n_ch) mask of Te readings flagged by a screen.
+        ne_dropped: (n_t, n_ch) mask of ne readings flagged by a screen.
 
     Returns:
-        (te_y, ne_y, n_te_taken, n_ne_taken): the readings with every dropped channel NaN in both,
+        (te_y, ne_y, n_te_taken, n_ne_taken): readings with every flagged channel NaN in both,
         and how many readings of each variable the other variable's drops took along.
     """
     channel_dropped = te_dropped | ne_dropped
@@ -165,247 +70,87 @@ def drop_in_both(
     return te_y_out, ne_y_out, int(te_taken.sum()), int(ne_taken.sum())
 
 
-def _screen_rows(
-    x_rows: np.ndarray, y_rows: np.ndarray, err_rows: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Run the error-outlier and spike screens on every row of one variable.
+def clean_fit_rows(fit_input: ShotFitInput, shot: int) -> ShotFitInput:
+    """Apply minimal physics sanity cuts and the 2% relative error floor to raw Thomson rows.
+
+    Only channels that are explicitly present and invalid in one variable
+    (non-positive value, degenerate error <= 1e-4, or error > value)
+    trigger coupled rejection in the other variable
+    Channels already masked as NaN in both value and errorleave the paired variable untouched.
+    (such as a known hardware-faulty single-variable channel)
 
     Args:
-        x_rows: (n_t, n_ch) channel rho_tor_norm positions.
-        y_rows: (n_t, n_ch) channel values, NaN where invalid.
-        err_rows: (n_t, n_ch) channel errors.
-
-    Returns:
-        (error_outliers, spikes): the (n_t, n_ch) masks of the points each screen flagged.
-    """
-    error_outliers = np.zeros(y_rows.shape, dtype=bool)
-    spikes = np.zeros(y_rows.shape, dtype=bool)
-    for row in range(y_rows.shape[0]):
-        x = x_rows[row]
-        y = y_rows[row]
-        err = err_rows[row]
-        valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(err)
-        idx = np.flatnonzero(valid)
-        row_error_outliers = _error_outliers(x[idx], err[idx])
-        error_outliers[row, idx[row_error_outliers]] = True
-        # The spike screen judges the survivors of the error screen
-        idx = idx[~row_error_outliers]
-        row_spikes = _isolated_spikes(x[idx], y[idx], err[idx])
-        spikes[row, idx[row_spikes]] = True
-    return error_outliers, spikes
-
-
-def _isolated_spikes(x: np.ndarray, y: np.ndarray, err: np.ndarray) -> np.ndarray:
-    """Find points that disagree with both immediate radial neighbours.
-
-    A point is flagged only when its neighbours agree with each other,
-    independent of any GP fit or hyperparameters.
-    A GP reference fit can be flexible enough to bend down and absorb a single bad point
-    along with its genuinely consistent neighbours,
-    which is exactly what let a near-zero misfired channel escape zk's leave-one-out removal on a C-Mod Te slice.
-    Comparing a point only to its immediate neighbours in rho_tor_norm
-    catches an isolated single-channel spike however flexible the eventual fit is.
-
-    A point (not the first or last, by rho_tor_norm) is flagged when its neighbours
-    agree with each other (within SPIKE_SIGMA_NEIGHBOR combined sigma)
-    but it disagrees with their average (by more than SPIKE_SIGMA_LOCAL combined sigma).
-    A genuine trend, where the neighbours themselves disagree, never trips this.
-
-    Args:
-        x: (n,) channel rho_tor_norm positions, NaN-free.
-        y: (n,) channel values.
-        err: (n,) channel errors.
-
-    Returns:
-        (n,) mask of the spikes, in the input order.
-    """
-    spike = np.zeros(x.size, dtype=bool)
-    if x.size < 3:
-        return spike
-    order = np.argsort(x)
-    ys, es = y[order], err[order]
-
-    y_left, y_right = ys[:-2], ys[2:]
-    e_left, e_right = es[:-2], es[2:]
-    y_mid, e_mid = ys[1:-1], es[1:-1]
-
-    neighbor_sigma = np.sqrt(e_left**2 + e_right**2)
-    neighbors_agree = np.abs(y_left - y_right) <= SPIKE_SIGMA_NEIGHBOR * neighbor_sigma
-    neighbor_mean = 0.5 * (y_left + y_right)
-    neighbor_mean_err = 0.5 * neighbor_sigma
-    local_sigma = np.sqrt(e_mid**2 + neighbor_mean_err**2)
-    point_disagrees = np.abs(y_mid - neighbor_mean) > SPIKE_SIGMA_LOCAL * local_sigma
-
-    spike[order[1:-1]] = neighbors_agree & point_disagrees
-    return spike
-
-
-def _error_outliers(x: np.ndarray, err: np.ndarray) -> np.ndarray:
-    """Find points whose error bar dwarfs the local error level.
-
-    A point is flagged when its error exceeds ERR_OUTLIER_FACTOR times the
-    median error of its neighbours (within ERR_OUTLIER_HALFWIDTH in rho_tor_norm),
-    and only when at least ERR_OUTLIER_MIN_NEIGHBORS are there to define a local error level.
-    See the constants' block comment for the calibration.
-
-    Args:
-        x: (n,) channel rho_tor_norm positions, NaN-free.
-        err: (n,) channel errors.
-
-    Returns:
-        (n,) mask of the error outliers.
-    """
-    outlier = np.zeros(x.size, dtype=bool)
-    if x.size < ERR_OUTLIER_MIN_NEIGHBORS + 1:
-        return outlier
-    for i in range(x.size):
-        near = np.abs(x - x[i]) <= ERR_OUTLIER_HALFWIDTH
-        near[i] = False
-        if int(near.sum()) < ERR_OUTLIER_MIN_NEIGHBORS:
-            continue
-        local_err = np.median(err[near])
-        outlier[i] = err[i] > ERR_OUTLIER_FACTOR * local_err
-    return outlier
-
-
-def relative_dips(
-    x_rows: np.ndarray,
-    y_rows: np.ndarray,
-    ratio: float = DIP_RATIO,
-    rho_max: float = DIP_RHO_TOR_NORM_MAX,
-) -> np.ndarray:
-    """Find readings under ratio times both immediate rho neighbours, inside rho_max.
-
-    The innermost reading is judged against the next two and the outermost is never judged.
-    Scale-free and GP-free, so it runs on any units.
-
-    Args:
-        x_rows: (n_t, n_ch) channel rho_tor_norm positions.
-        y_rows: (n_t, n_ch) channel values, NaN where invalid.
-        ratio: A reading under this fraction of both neighbours is a dip.
-        rho_max: Readings at or past this are not judged.
-
-    Returns:
-        (n_t, n_ch) mask of the dips.
-    """
-    dips = np.zeros(y_rows.shape, dtype=bool)
-    for row in range(y_rows.shape[0]):
-        valid = np.isfinite(x_rows[row]) & np.isfinite(y_rows[row])
-        idx = np.flatnonzero(valid)
-        if idx.size < 3:
-            continue
-        order = idx[np.argsort(x_rows[row][idx])]
-        x = x_rows[row][order]
-        y = y_rows[row][order]
-        for k in range(order.size - 1):
-            if x[k] >= rho_max:
-                break
-            neighbours = (1, 2) if k == 0 else (k - 1, k + 1)
-            neighbour_min = min(y[j] for j in neighbours)
-            dips[row, order[k]] = y[k] < ratio * neighbour_min
-    return dips
-
-
-def drop_broken_channels(
-    var_name: str, rho_rows: np.ndarray, value_rows: np.ndarray, error_rows: np.ndarray
-) -> np.ndarray:
-    """NaN out the channels biased against their neighbours the same way for a whole shot.
-
-    The fit worker's per-slice outlier pass judges each slice alone, so a channel only 2-4 sigma off per slice survives.
-    Persistence across the shot separates broken hardware from real structure:
-    a miscalibrated channel is biased the same way all shot, where profiles only give a slight monotonic bias.
-    Per slice, each channel with both rho_tor_norm neighbours finite gets z = (y - neighbour mean) / combined sigma,
-    see the BROKEN_* constants for when a channel is dropped.
-
-    Args:
-        var_name: Variable name for the log line.
-        rho_rows: (n_t, n_ch) channel rho_tor_norm positions.
-        value_rows: (n_t, n_ch) channel values.
-        error_rows: (n_t, n_ch) channel errors, with the fit's floors applied.
-
-    Returns:
-        value_rows with the broken channels NaN, a copy when any were.
-    """
-    n_t, n_ch = value_rows.shape
-    z_scores_by_channel: list[list[float]] = [[] for _ in range(n_ch)]
-    for row in range(n_t):
-        valid = (
-            np.isfinite(rho_rows[row])
-            & np.isfinite(value_rows[row])
-            & np.isfinite(error_rows[row])
-        )
-        if int(valid.sum()) < BROKEN_MIN_VALID_CHANNELS:
-            continue
-        valid_channels = np.flatnonzero(valid)
-        channels_by_rho = valid_channels[np.argsort(rho_rows[row][valid_channels])]
-        values = value_rows[row][channels_by_rho]
-        errors = error_rows[row][channels_by_rho]
-        for k in range(1, channels_by_rho.size - 1):
-            neighbour_mean = 0.5 * (values[k - 1] + values[k + 1])
-            combined_sigma = np.sqrt(
-                errors[k] ** 2 + 0.25 * (errors[k - 1] ** 2 + errors[k + 1] ** 2)
-            )
-            z_score = (values[k] - neighbour_mean) / combined_sigma
-            z_scores_by_channel[channels_by_rho[k]].append(float(z_score))
-    broken = []
-    for channel in range(n_ch):
-        z_scores = np.asarray(z_scores_by_channel[channel])
-        if z_scores.size < BROKEN_MIN_SLICES:
-            continue
-        z_median = float(np.median(z_scores))
-        if abs(z_median) < BROKEN_Z_MEDIAN_MIN:
-            continue
-        same_side_fraction = float(np.mean(np.sign(z_scores) == np.sign(z_median)))
-        if same_side_fraction >= BROKEN_SAME_SIDE_FRACTION:
-            broken.append(channel)
-    if not broken:
-        return value_rows
-    logger.info(f"ts {var_name}: dropped persistently-biased channel(s) {broken}")
-    value_rows = value_rows.copy()
-    value_rows[:, broken] = np.nan
-    return value_rows
-
-
-def drop_huge_error_readings(
-    te_y: np.ndarray,
-    te_err: np.ndarray,
-    ne_y: np.ndarray,
-    ne_err: np.ndarray,
-    shot: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Drop every channel reading whose Te or ne error exceeds MAX_RELATIVE_ERROR times its value.
-
-    Both variables of the channel go, see drop_in_both.
-
-    Args:
-        te_y: (n_t, n_ch) Te readings.
-        te_err: (n_t, n_ch) Te errors.
-        ne_y: (n_t, n_ch) ne readings.
-        ne_err: (n_t, n_ch) ne errors.
+        fit_input: The shot's per-sample fit input, as prepare_fit_input built it.
         shot: Shot number, for the log line.
 
     Returns:
-        (te_y, ne_y) with those readings NaN.
+        Sanitized fit input with invalid readings set to NaN and errors floored at 2% relative.
     """
+    x = np.asarray(fit_input.x, dtype=float)
+    te_y = np.asarray(fit_input.te_y, dtype=float)
+    te_err = np.asarray(fit_input.te_err, dtype=float)
+    ne_y = np.asarray(fit_input.ne_y, dtype=float)
+    ne_err = np.asarray(fit_input.ne_err, dtype=float)
+
     with np.errstate(invalid="ignore"):
-        te_huge = te_err > MAX_RELATIVE_ERROR * te_y
-        ne_huge = ne_err > MAX_RELATIVE_ERROR * ne_y
-    te_y, ne_y, _, _ = drop_in_both(te_y, ne_y, te_huge, ne_huge)
-    n_huge = int((te_huge | ne_huge).sum())
-    if n_huge:
-        logger.info(
-            f"Shot {shot}: dropped {n_huge} channel readings with an error over "
-            f"{MAX_RELATIVE_ERROR:g}x the value"
+        in_range = np.isfinite(x) & (x >= 0.0) & (x <= MAX_FIT_RHO_TOR_NORM)
+        x_out = np.where(in_range, x, np.nan)
+
+        te_present = np.isfinite(te_y) | np.isfinite(te_err)
+        ne_present = np.isfinite(ne_y) | np.isfinite(ne_err)
+
+        te_bad = te_present & (
+            ~np.isfinite(te_y)
+            | ~np.isfinite(te_err)
+            | (te_y <= MIN_READING_VALUE)
+            | (te_err <= MIN_READING_ERROR)
+            | (te_err > MAX_RELATIVE_ERROR * te_y)
         )
-    return te_y, ne_y
+        ne_bad = ne_present & (
+            ~np.isfinite(ne_y)
+            | ~np.isfinite(ne_err)
+            | (ne_y <= MIN_READING_VALUE)
+            | (ne_err <= MIN_READING_ERROR)
+            | (ne_err > MAX_RELATIVE_ERROR * ne_y)
+        )
+
+    te_y_out, ne_y_out, n_te_taken, n_ne_taken = drop_in_both(
+        te_y, ne_y, te_bad, ne_bad
+    )
+    te_y_out = np.where(in_range, te_y_out, np.nan)
+    ne_y_out = np.where(in_range, ne_y_out, np.nan)
+
+    with np.errstate(invalid="ignore"):
+        te_err_out = np.where(
+            np.isfinite(te_y_out),
+            np.maximum(te_err, MIN_RELATIVE_ERROR_FLOOR * te_y_out),
+            np.nan,
+        )
+        ne_err_out = np.where(
+            np.isfinite(ne_y_out),
+            np.maximum(ne_err, MIN_RELATIVE_ERROR_FLOOR * ne_y_out),
+            np.nan,
+        )
+
+    if te_bad.any() or ne_bad.any():
+        logger.info(
+            f"Shot {shot}: sanity screen dropped {int(te_bad.sum())} te and {int(ne_bad.sum())} ne "
+            f"invalid readings (taking {n_te_taken} te and {n_ne_taken} ne paired readings along)"
+        )
+    return replace(
+        fit_input,
+        x=x_out,
+        te_y=te_y_out,
+        te_err=te_err_out,
+        ne_y=ne_y_out,
+        ne_err=ne_err_out,
+    )
 
 
 def drop_rows_without_core(
     fit_input: ShotFitInput, shot: int, core_coverage_rho_tor_norm: float
 ) -> ShotFitInput:
     """Empty every row of a variable whose valid channels all sit outside core_coverage_rho_tor_norm.
-
-    The worker then skips that variable of that row for too few points.
 
     Args:
         fit_input: The shot's fit input as it is staged, after the windows.
@@ -423,7 +168,6 @@ def drop_rows_without_core(
         valid = np.isfinite(fit_input.x) & np.isfinite(y_rows) & np.isfinite(err_rows)
         x_valid = np.where(valid, fit_input.x, np.inf)
         innermost = x_valid.min(axis=1)
-        # A row with no valid channel at all is left for the worker's own skip
         uncovered = valid.any(axis=1) & (innermost > core_coverage_rho_tor_norm)
         y_rows[uncovered] = np.nan
         emptied[f"{var}_y"] = y_rows
@@ -436,22 +180,74 @@ def drop_rows_without_core(
     return replace(fit_input, **emptied)
 
 
+def drop_poor_coverage_rows(
+    fit_input: ShotFitInput,
+    shot: int,
+    core_coverage_rho_tor_norm: float = CORE_COVERAGE_RHO_TOR_NORM,
+    edge_coverage_rho_tor_norm: float = EDGE_COVERAGE_RHO_TOR_NORM,
+    max_interior_gap: float = MAX_INTERIOR_GAP_RHO_TOR_NORM,
+) -> ShotFitInput:
+    """Empty any row of Te or ne lacking core/edge coverage or spanning too wide an interior gap.
+
+    Args:
+        fit_input: The shot's staged fit input, after windows.
+        shot: Shot number, for the log line.
+        core_coverage_rho_tor_norm: Maximum allowed innermost channel rho_tor_norm.
+        edge_coverage_rho_tor_norm: Minimum required outermost channel rho_tor_norm.
+        max_interior_gap: Maximum allowed gap between adjacent sorted channels inside rho <= 1.05.
+
+    Returns:
+        The fit input with poor-coverage rows set to NaN in te_y or ne_y.
+    """
+    emptied = {}
+    counts = {}
+    for var in ("te", "ne"):
+        y_rows = np.array(getattr(fit_input, f"{var}_y"), dtype=float)
+        err_rows = getattr(fit_input, f"{var}_err")
+        n_dropped = 0
+        for row in range(y_rows.shape[0]):
+            valid = (
+                np.isfinite(fit_input.x[row])
+                & np.isfinite(y_rows[row])
+                & np.isfinite(err_rows[row])
+            )
+            if not valid.any():
+                continue
+            xs = np.sort(fit_input.x[row, valid])
+            xs_in = xs[xs <= _INTERIOR_GAP_RHO_MAX]
+            if (
+                xs_in.size < 2
+                or float(xs_in[0]) > core_coverage_rho_tor_norm
+                or float(xs_in[-1]) < edge_coverage_rho_tor_norm
+                or float(np.max(np.diff(xs_in))) > max_interior_gap
+            ):
+                y_rows[row] = np.nan
+                n_dropped += 1
+        emptied[f"{var}_y"] = y_rows
+        counts[var] = n_dropped
+    if any(counts.values()):
+        logger.info(
+            f"Shot {shot}: radial coverage gate (rho_min<={core_coverage_rho_tor_norm:g}, "
+            f"rho_max>={edge_coverage_rho_tor_norm:g}, gap<={max_interior_gap:g}) "
+            f"skipped {counts['te']} te and {counts['ne']} ne rows"
+        )
+    return replace(fit_input, **emptied)
+
+
 def low_side_channels(
     rho_tor_norm: np.ndarray, chord_position: np.ndarray
 ) -> np.ndarray:
     """Mark the channels on the low side of the chord's crossing of the axis, slice by slice.
 
     The branches split at the channel of lowest rho_tor_norm,
-    where the chord passes closest to the magnetic axis of the reconstruction the channels were mapped through.
-    The low side is where the channel position along the chord is below that channel's,
-    the inboard branch for a major radius, the branch below the axis for a height.
+    where the chord passes closest to the magnetic axis of the reconstruction.
 
     Args:
         rho_tor_norm: (n_t, n_ch) channel positions, NaN where unmapped.
         chord_position: (n_t, n_ch) channel positions along the chord [m].
 
     Returns:
-        (n_t, n_ch) mask of the low side channels, False in slices with no mapped channel.
+        (n_t, n_ch) mask of the low-side channels, False in slices with no mapped channel.
     """
     mapped = np.isfinite(rho_tor_norm).any(axis=1)
     rho_filled = np.where(np.isfinite(rho_tor_norm), rho_tor_norm, np.inf)
@@ -460,97 +256,120 @@ def low_side_channels(
     return mapped[:, None] & (chord_position < position_axis)
 
 
-def branch_disagreement_errors(
-    rho_tor_norm: np.ndarray, y: np.ndarray, err: np.ndarray, low_side: np.ndarray
-) -> np.ndarray:
-    """Add half the local disagreement between the two branches of a chord to the errors in quadrature.
+def branch_disagreement_core_frac(
+    x: np.ndarray, y: np.ndarray, err: np.ndarray, low_side: np.ndarray
+) -> float:
+    """Compute robust two-branch disagreement across rho in [0.15, 0.80] normalized by core value
 
-    See the BRANCH_* constants for the calibration.
-    A channel with fewer than BRANCH_MIN_CHANNELS estimates within BRANCH_SMOOTH_HALFWIDTH keeps its error.
+    Bins [0.15, 0.80] into 5 bins of width 0.13.
+    In each bin with at least _BRANCH_MIN_POINTS_PER_BIN valid channels on both branches,
+    computes |median(y_low) - median(y_high)| / y_core and returns the median across bins.
+    Using per-bin medians prevents isolated outlier channels from triggering rejection.
 
     Args:
-        rho_tor_norm: (n_t, n_ch) channel positions, NaN where unmapped.
-        y: (n_t, n_ch) channel values, NaN where invalid.
-        err: (n_t, n_ch) channel errors.
-        low_side: (n_t, n_ch) mask of one branch (low_side_channels).
+        x: (n_ch,) channel rho_tor_norm positions for one slice.
+        y: (n_ch,) channel values in fit units.
+        err: (n_ch,) channel errors in fit units.
+        low_side: (n_ch,) boolean mask marking one branch (low_side_channels).
 
     Returns:
-        The (n_t, n_ch) inflated errors.
+        Median normalized branch disagreement, or NaN if fewer than 2 bins overlap.
     """
-    err_out = np.array(err, dtype=float)
-    for i_time in range(y.shape[0]):
-        rho = rho_tor_norm[i_time]
-        valid = np.isfinite(rho) & np.isfinite(y[i_time])
-        is_low_side = low_side[i_time]
-        delta = np.full(rho.shape, np.nan)
-        for side in (True, False):
-            this = np.flatnonzero(valid & (is_low_side == side))
-            other = valid & (is_low_side != side)
-            if other.sum() < 2 or this.size == 0:
-                continue
-            order = np.argsort(rho[other])
-            rho_other = rho[other][order]
-            y_other = y[i_time][other][order]
-            right = np.searchsorted(rho_other, rho[this])
-            right_clipped = np.clip(right, 1, rho_other.size - 1)
-            gap = rho_other[right_clipped] - rho_other[right_clipped - 1]
-            bracketed = (right > 0) & (right < rho_other.size) & (gap <= BRANCH_MAX_GAP)
-            y_other_at_this = np.interp(rho[this], rho_other, y_other)
-            delta_this = y[i_time][this] - y_other_at_this
-            delta[this[bracketed]] = delta_this[bracketed]
-        abs_delta = np.abs(delta)
-        has_delta = np.isfinite(abs_delta)
-        disagreement = np.full(rho.shape, np.nan)
-        for k in np.flatnonzero(valid):
-            near = np.abs(rho - rho[k]) <= BRANCH_SMOOTH_HALFWIDTH
-            window = has_delta & near
-            if window.sum() >= BRANCH_MIN_CHANNELS:
-                disagreement[k] = np.median(abs_delta[window])
-        inflate = np.isfinite(disagreement)
-        err_out[i_time, inflate] = np.hypot(
-            err[i_time, inflate], 0.5 * disagreement[inflate]
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    err = np.asarray(err, dtype=float)
+    low = np.asarray(low_side, dtype=bool)
+    with np.errstate(invalid="ignore"):
+        ok = (
+            np.isfinite(x)
+            & np.isfinite(y)
+            & np.isfinite(err)
+            & (x >= 0.0)
+            & (x <= MAX_FIT_RHO_TOR_NORM)
+            & (y > MIN_READING_VALUE)
+            & (err > MIN_READING_ERROR)
+            & (err <= MAX_RELATIVE_ERROR * y)
         )
-    return err_out
+    if int(ok.sum()) < 10:
+        return float(np.nan)
+    core_vals = y[ok & (x <= 0.30)]
+    core_scale = (
+        float(np.median(core_vals))
+        if core_vals.size >= 3
+        else float(np.percentile(y[ok], 85))
+    )
+    if not np.isfinite(core_scale) or core_scale <= 1e-6:
+        return float(np.nan)
+    inb = ok & low
+    outb = ok & ~low
+    diffs = []
+    for lo, hi in zip(_BRANCH_BIN_EDGES[:-1], _BRANCH_BIN_EDGES[1:]):
+        mi = inb & (x >= lo) & (x < hi)
+        mo = outb & (x >= lo) & (x < hi)
+        if (
+            int(mi.sum()) >= _BRANCH_MIN_POINTS_PER_BIN
+            and int(mo.sum()) >= _BRANCH_MIN_POINTS_PER_BIN
+        ):
+            diffs.append(
+                abs(float(np.median(y[mi])) - float(np.median(y[mo]))) / core_scale
+            )
+    if len(diffs) < _BRANCH_MIN_OVERLAP_BINS:
+        return float(np.nan)
+    return float(np.median(diffs))
 
 
-def persistently_low_channels(x_rows: np.ndarray, y_rows: np.ndarray) -> np.ndarray:
-    """Find the channels that read far under their rho neighbours in most slices of a shot.
+def drop_non_flux_function_slices(
+    rho_tor_norm: np.ndarray,
+    te_y: np.ndarray,
+    te_err: np.ndarray,
+    ne_y: np.ndarray,
+    ne_err: np.ndarray,
+    low_side: np.ndarray,
+    shot: int,
+    max_branch_diff: float = MAX_BRANCH_DISAGREEMENT_CORE,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Drop entire slices where either Te or ne disagrees systematically across the two chord branches.
 
-    In each slice a reading inside PERSISTENT_RHO_MAX is divided by the median of the other readings
-    within PERSISTENT_HALFWIDTH of it in rho (at least PERSISTENT_MIN_NEIGHBOURS of them).
-    A channel judged in at least PERSISTENT_MIN_SLICES slices is low
-    when that ratio is under PERSISTENT_LOW_RATIO in more than PERSISTENT_MIN_FRACTION of them.
-    One variable at a time, since a broken ne calibration leaves Te alone.
+    Strictly causal (judges each slice independently). Used on MAST where inboard and
+    outboard branches can diverge strongly during ramp-up or equilibrium misalignment.
 
     Args:
-        x_rows: (n_t, n_ch) channel rho_tor_norm positions.
-        y_rows: (n_t, n_ch) channel values, NaN where invalid.
+        rho_tor_norm: (n_t, n_ch) channel rho_tor_norm positions.
+        te_y: (n_t, n_ch) Te readings in fit units.
+        te_err: (n_t, n_ch) Te errors in fit units.
+        ne_y: (n_t, n_ch) ne readings in fit units.
+        ne_err: (n_t, n_ch) ne errors in fit units.
+        low_side: (n_t, n_ch) boolean mask of one branch (low_side_channels).
+        shot: Shot number, for the log line.
+        max_branch_diff: Maximum allowed median branch disagreement as a fraction of y_core.
 
     Returns:
-        (n_ch,) mask of the persistently low channels.
+        (te_y_out, te_err_out, ne_y_out, ne_err_out) with rejected slices set to NaN
+        in both values and errors.
     """
-    n_channels = y_rows.shape[1]
-    low_counts = np.zeros(n_channels, dtype=int)
-    judged_counts = np.zeros(n_channels, dtype=int)
-    for row in range(y_rows.shape[0]):
-        x_row = x_rows[row]
-        y_row = y_rows[row]
-        with np.errstate(invalid="ignore"):
-            mask_judged = (
-                np.isfinite(x_row) & np.isfinite(y_row) & (x_row < PERSISTENT_RHO_MAX)
-            )
-        idx_judged = np.flatnonzero(mask_judged)
-        for channel in idx_judged:
-            distance = np.abs(x_row[idx_judged] - x_row[channel])
-            mask_near = distance <= PERSISTENT_HALFWIDTH
-            idx_near = idx_judged[mask_near & (idx_judged != channel)]
-            if idx_near.size < PERSISTENT_MIN_NEIGHBOURS:
-                continue
-            neighbour_median = np.median(y_row[idx_near])
-            judged_counts[channel] += 1
-            low_counts[channel] += (
-                y_row[channel] < PERSISTENT_LOW_RATIO * neighbour_median
-            )
-    mask_enough = judged_counts >= PERSISTENT_MIN_SLICES
-    low_fraction = low_counts / np.maximum(judged_counts, 1)
-    return mask_enough & (low_fraction > PERSISTENT_MIN_FRACTION)
+    te_out = np.array(te_y, dtype=float)
+    te_err_out = np.array(te_err, dtype=float)
+    ne_out = np.array(ne_y, dtype=float)
+    ne_err_out = np.array(ne_err, dtype=float)
+    n_dropped = 0
+    for row in range(te_out.shape[0]):
+        d_te = branch_disagreement_core_frac(
+            rho_tor_norm[row], te_out[row], te_err_out[row], low_side[row]
+        )
+        d_ne = branch_disagreement_core_frac(
+            rho_tor_norm[row], ne_out[row], ne_err_out[row], low_side[row]
+        )
+        if (np.isfinite(d_te) and d_te > max_branch_diff) or (
+            np.isfinite(d_ne) and d_ne > max_branch_diff
+        ):
+            te_out[row] = np.nan
+            te_err_out[row] = np.nan
+            ne_out[row] = np.nan
+            ne_err_out[row] = np.nan
+            n_dropped += 1
+    if n_dropped:
+        logger.info(
+            f"Shot {shot}: dropped {n_dropped} non-flux-function slice(s) "
+            f"(branch disagreement > {max_branch_diff:g}x core)"
+        )
+    return te_out, te_err_out, ne_out, ne_err_out

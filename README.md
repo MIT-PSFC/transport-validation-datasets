@@ -138,8 +138,6 @@ Each DIII-D IDA profile is a fit over a window centered on its slice time and is
 so it uses data up to `max_ida_lookahead` (30 ms) after it.
 The read drops the slices whose window ends later than that (`ida_dataset`),
 and takes a file without window variables to meet the limit, since IDA-lite fits a 20 ms window by default.
-Two Thomson screens judge a channel over every slice of the shot and drop it from all of them:
-`cleaning.drop_broken_channels` on C-Mod and `cleaning.persistently_low_channels` on TCV.
 Window-average mode fits one profile pooled over each window and fills the whole window with it
 (see [Shotlists and time windows](#shotlists-and-time-windows)).
 A few constants of a shot are whole-shot medians:
@@ -290,45 +288,31 @@ A change to the filter code alone needs the notes deleted too.
 A shot that is accepted loses its note, so the notes count only the current rejections.
 
 Fit stage: the Thomson channels map through the nearest usable reconstruction in reach,
-the Thomson screens in `cleaning.py` run on every sample before fitting,
-and the fit method's own checks give each slice a fit status.
-The zk fits keep the Adam iteration cap of mkgp (`OPTIMIZER_MAXITER`),
-and the fit files record in `t_e_fit_capped` and `n_e_fit_capped` whether the winning ascent of each fit stopped there.
-The stores leave the flags out, with the hyperparameters.
-Each device raises its error bars to its `error_floors` (`cleaning.floor_errors`), recorded in the fit settings:
-on C-Mod 15 percent and 15 eV for Te and 10 percent and 1e18 m^-3 for ne, on TCV 5 percent and 10 eV and 1e18 m^-3, none on MAST.
-DIII-D has none either, its IDA errors are used as they are.
-MAST and TCV drop the channels past rho_tor_norm 1.1 (`MAX_FIT_RHO_TOR_NORM`), C-Mod screens its far SOL with `SOL_NE_MAX` instead.
+the shared minimal physics sanity screen (`cleaning.clean_fit_rows`) drops channels past
+rho_tor_norm 1.1 (`MAX_FIT_RHO_TOR_NORM`), drops non-positive/degenerate readings and
+readings with error > value (coupled across Te and ne via `cleaning.drop_in_both`),
+and applies a 2 percent physical minimum relative error floor.
+After windowing, `cleaning.drop_poor_coverage_rows` skips slices lacking core coverage
+(`rho_min > 0.10`), edge coverage (`rho_max < 0.80`), or spanning an interior gap over `0.30`.
+The `zk` fit method fits a Cauchy-robust monotonic `mtanh` physical mean
+plus an even Matern-5/2 Student-t GP residual in shifted log-ratio space
+with learned relative jitter and synthetic zero-value
+and zero-gradient boundary anchors at rho_tor_norm 1.3–1.6.
 A channel below psi_N 1 more than 5 mm outside its reconstruction's boundary contour sits in a private flux region,
 under an X-point, so it is left unmapped (TCV's vertical chord reaches below the lower X-point, where such channels read a few eV).
 DIII-D's IDA points map through the DISPY q profile instead,
 and the ida fit method carries IDA's own GP fit onto the fit grid without refitting it,
 so the shared Thomson screens do not run on them (`prefit_profiles`).
 
-Before those, each device screens its TS channels in `prepare_fit_input`:
+Device-specific `prepare_fit_input` steps:
 
-- C-Mod drops the Te of the core channel at z = 0.082 m (`TE_FAULTY_CHANNEL_Z`),
+- C-Mod drops the Te of the hardware-faulty core channel at z = 0.082 m (`TE_FAULTY_CHANNEL_Z`),
   which reads ~1.6x the low-field-side ECE at the same rho through 2016, and keeps its ne.
-  It drops ne readings whose error exceeds 1e20 m^-3 (`NE_ERROR_MAX`),
-  ne readings past the separatrix above 0.9e20 m^-3 (`SOL_NE_MAX`),
-  readings or errors under 1 eV or 1e17 m^-3 (`READING_MIN`), analysis artifacts,
-  Te under 0.4 keV inside rho_tor_norm 0.4 (`CORE_TE_MIN`),
-  and readings under 0.35x both rho neighbours inside rho_tor_norm 0.97 (`cleaning.relative_dips`).
-  A reading these screens drop takes the other variable of the channel with it (`cleaning.drop_in_both`),
-  since Thomson scattering measures Te and ne from one spectrum.
-  Channels biased against their neighbours all shot are dropped last,
-  in the biased variable only (`cleaning.drop_broken_channels`).
-  Errors are floored at 15 percent or 15 eV in Te and 10 percent or 1e18 m^-3 in ne,
-  the systematic errors Hughes et al. quote (RSI 72, 1107, 2001).
-- MAST drops readings whose error exceeds their value (`cleaning.drop_huge_error_readings`),
-  and the inboard channels past rho_tor_norm 0.8 (`MAX_INBOARD_RHO_TOR_NORM`),
-  which read 20-40 percent high in Te there (Te not a flux function, choosing outboard side as more conventional tokamak-like).
-  Inside it, where the inboard and outboard branches disagree,
-  both get half the disagreement added to their errors in quadrature (`cleaning.branch_disagreement_errors`).
-- TCV drops readings whose error exceeds their value,
-  and the channels of each variable that read far under their rho neighbours for most of a shot (`cleaning.persistently_low_channels`).
-  Errors are floored at 5 percent or 10 eV in Te and 5 percent or 1e18 m^-3 in ne.
-  Where the branches below and above the axis disagree, both get half the disagreement added to their errors in quadrature.
+- MAST drops entire slices where inboard and outboard branches disagree systematically across
+  rho_tor_norm 0.15–0.80 by more than 20 percent of the core value in either Te or ne
+  (`cleaning.drop_non_flux_function_slices`), and drops inboard channels past rho_tor_norm 0.8
+  (`MAX_INBOARD_RHO_TOR_NORM`), which read 20–40 percent high in Te there.
+- TCV applies no device-specific screens beyond flux mapping and unit conversion.
 - DIII-D drops the IDA points whose value or error is not finite and positive
   and the IDA slices left without a usable Te or ne point (`_screened_ida_rows`).
   A point with a large error is kept.
@@ -392,10 +376,7 @@ indicating a large change in the Thomson density calibration.
 - **TCV density gate.** TCV Thomson ne is calibrated to the FIR interferometer, so `density_ratio_bounds` only catches a broken calibration of either.
   A dead FIR reads ~0 and its Thomson with it (70353, 70356), which the n_e_line_average floor catches instead.
 - **TCV branches.** Below the axis Te reads 3-8 percent above the channels above it, ne a few percent.
-  The branch error inflation (`cleaning.branch_disagreement_errors`) leaves the fit between the two.
-- **TCV broken channels.** Some channels read far under their neighbours for a whole shot (64529 loses six upper ne channels),
-  and `cleaning.persistently_low_channels` drops them per variable before fitting.
-  A channel that is broken in fewer than half the slices of a shot stays, for the per-sample screens.
+  The GP's learned relative jitter and Student-t likelihood absorb the mild branch offset.
 - **TCV Thomson timing.** The laser fires every ~17 ms at times like 17.34 ms, which `snap_to_grid` moves to 17 ms, up to 0.5 ms early.
 - **DIII-D IDA mapping.** IDA's psi_N comes from its own reconstruction, which the files do not name,
   while the q profile that maps it onto rho_tor_norm comes from the DISPY EFIT.
@@ -522,7 +503,7 @@ which a repull or a rerun of the unprocessed stage after a filter change rewrite
 The check reads file times, so a build directory copied elsewhere must keep them (`cp -p`, `rsync -a`).
 
 Every device table also takes `pedestal_rho_tor_norm`, the pedestal location every fit uses, 1.0 by default.
-zk places its kernel's length-scale transition there, and akho centers its mtanh there.
+zk initializes its mtanh pedestal mean there, and akho centers its mtanh there.
 One value for both Te and ne. It is staged and checked like the anchors.
 
 ```toml

@@ -24,8 +24,7 @@ from transport_validation_datasets.machine.mast.shotlist import (
     _near_axis_fraction,
 )
 
-# Carries Thomson, an equilibrium, and a limiter contour, and is the shot the
-# hollow-ne calibration notes in gp_fitting/zk/quality.py refer to
+# Carries Thomson, an equilibrium, and a limiter contour
 TEST_SHOT = 30097
 
 

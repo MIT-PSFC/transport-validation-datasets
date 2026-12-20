@@ -7,15 +7,8 @@ from disruption_py.settings import RetrievalSettings
 from loguru import logger
 
 from transport_validation_datasets import TIME_COORD
-from transport_validation_datasets.cleaning import (
-    DIP_RATIO,
-    drop_broken_channels,
-    drop_in_both,
-    floor_errors,
-    relative_dips,
-)
 from transport_validation_datasets.dispy_utils import retrieve_shot, summary
-from transport_validation_datasets.gp_fitting.batch_io import FitBounds, ShotFitInput
+from transport_validation_datasets.gp_fitting.batch_io import ShotFitInput
 from transport_validation_datasets.machine.cmod.dispy_methods import (
     CmodAeqdskMethods,
     CmodEfitMethods,
@@ -177,13 +170,6 @@ EXCLUDED_RUN_SHOTS = (
     1160824028,
 )
 
-# C-Mod channel screens in the fit units, Te [keV] and ne [1e20 m^-3], see prepare_fit_input
-NE_ERROR_MAX = 1.0
-SOL_NE_MAX = 0.9
-READING_MIN = 0.001
-CORE_RHO_MAX = 0.4
-CORE_TE_MIN = 0.4
-
 # The core TS channel at this height [m] reads Te 1.58x the ECE at the same rho (~0.29),
 # where every other core channel reads 1.02-1.17x (26 shots with low-field-side ECE).
 # Its Te is dropped from every fit (_te_faulty_channels), its ne is kept.
@@ -260,26 +246,6 @@ class CModDataWorkflow(DataWorkflow):
     # Ensure there is some minimum amount of profile data to fit per shot
     min_fresh_profiles = 10
     min_fresh_profile_rate = 20.0
-
-    # GP fit staging knobs
-    # Minimum valid (rho_tor_norm, value) pairs required per timestep to run the GP fit,
-    # compared against the channel count AFTER the per-shot quality screens (cleaning.drop_broken_channels).
-    # Many C-Mod shots carry exactly 10 core channels and the faulty one's Te is always dropped,
-    # so this tolerates one more bad channel.
-    fit_min_points = 8
-    # C-Mod TS error bars run far below the systematic errors.
-    # Hughes et al., RSI 72, 1107 (2001) quote 10-20 percent systematic errors in Te and ne,
-    # and an edge Te range starting at 15 eV.
-    error_floors = {"te": (0.15, 0.015), "ne": (0.10, 0.01)}
-    # Hyperparameter bounds for the GP fit, per variable.
-    # Amplitude floor 1, the data scale since each slice is normalized to a max of 1.
-    # Below it the fits fall into a low-amplitude mean regression under peaked cores, with the axis under 0.7 of the core data.
-    # ne core scale ceiling 1: a quarter of the ne fits go past 0.7 given the room, and the ne double dips halve.
-    # Te keeps the 0.7 ceiling, a 0.5 or 0.6 one changes nothing.
-    fit_bounds = {
-        "te": FitBounds(l1_min=0.35, var_min=1.0),
-        "ne": FitBounds(l1_min=0.55, l1_max=1.0, var_min=1.0),
-    }
 
     def get_shotlist_from_source(self) -> list[int]:
         """Retrieve shotlist from C-Mod SQL database.
@@ -459,10 +425,8 @@ class CModDataWorkflow(DataWorkflow):
 
         1: Map the TS channels onto rho_tor_norm through the magnetics-only EFIT
         2: Convert to the fit units (Te [keV], ne [1e20 m^-3])
-        3: C-Mod channel quality screens and error floors, calibrated in those units.
-           A reading a screen drops in Te or ne takes the other's reading of that channel with it (cleaning.drop_in_both).
-           The Te of _te_faulty_channels is dropped before any screen, so their ne stays,
-           and cleaning.drop_broken_channels runs after, so a shot-long bias in one variable keeps the other.
+        3: Mask the hardware-faulty core Te channel (_te_faulty_channels) in both te_y and te_err,
+           so its sound ne reading stays untouched by the shared sanity screen (cleaning.clean_fit_rows).
 
         Args:
             shot: Shot number being staged.
@@ -480,62 +444,10 @@ class CModDataWorkflow(DataWorkflow):
 
         ds_shot = ds.squeeze("shot", drop=True)
         te_y, te_err, ne_y, ne_err = channel_fit_rows(ds_shot, ts_times)
-        # Before the raw validity below, so drop_in_both never takes the sound ne of a faulty Te channel
+        # Mask both value and error so clean_fit_rows never couples this single-variable hardware fault into ne
         te_faulty = _te_faulty_channels(ds_shot)
         te_y[:, te_faulty] = np.nan
-        # What each variable offers before the screens, so what they drop can be coupled
-        te_valid_raw = np.isfinite(te_y) & np.isfinite(te_err)
-        ne_valid_raw = np.isfinite(ne_y) & np.isfinite(ne_err)
-
-        # Density channels too uncertain to constrain the fit, typically bad edge or SOL channels.
-        # On 1160609014 a ne ~4, err ~2 channel past the separatrix drove a spike to ne ~19 at rho 1.0.
-        ne_y = np.where(ne_err > NE_ERROR_MAX, np.nan, ne_y)
-        # SOL density is low, so a point past the separatrix reading above SOL_NE_MAX is a bad channel.
-        # These screens stand in for the MAX_FIT_RHO_TOR_NORM cut of MAST and TCV, so C-Mod keeps its far-SOL channels.
-        ne_y = np.where((rho_tor_norm > 1.0) & (ne_y > SOL_NE_MAX), np.nan, ne_y)
-
-        # Readings or error bars under READING_MIN are analysis artifacts:
-        # Te pinned near 9 eV with a 0.02 to 0.05 eV error bar on 40 of 272,000 readings,
-        # which the error floors below would otherwise keep at 15 eV.
-        te_y = np.where(te_y < READING_MIN, np.nan, te_y)
-        te_err = np.where(te_err < READING_MIN, np.nan, te_err)
-        ne_y = np.where(ne_y < READING_MIN, np.nan, ne_y)
-        ne_err = np.where(ne_err < READING_MIN, np.nan, ne_err)
-
-        # Near the magnetic axis, Te this low is not physically real
-        core_problem = (rho_tor_norm < CORE_RHO_MAX) & (te_y < CORE_TE_MIN)
-        te_y = np.where(core_problem, np.nan, te_y)
-
-        # A reading far under both its rho neighbours is probably a dead channel
-        te_dips = relative_dips(rho_tor_norm, te_y)
-        ne_dips = relative_dips(rho_tor_norm, ne_y)
-        te_y = np.where(te_dips, np.nan, te_y)
-        ne_y = np.where(ne_dips, np.nan, ne_y)
-        if te_dips.any() or ne_dips.any():
-            logger.info(
-                f"Shot {shot}: dropped {int(te_dips.sum())} te and {int(ne_dips.sum())} ne readings "
-                f"under {DIP_RATIO}x both rho neighbours"
-            )
-
-        te_err = floor_errors(te_y, te_err, *self.error_floors["te"])
-        ne_err = floor_errors(ne_y, ne_err, *self.error_floors["ne"])
-
-        te_valid = np.isfinite(te_y) & np.isfinite(te_err)
-        ne_valid = np.isfinite(ne_y) & np.isfinite(ne_err)
-        te_y, ne_y, n_te_taken, n_ne_taken = drop_in_both(
-            te_y, ne_y, te_valid_raw & ~te_valid, ne_valid_raw & ~ne_valid
-        )
-        if n_te_taken or n_ne_taken:
-            logger.info(
-                f"Shot {shot}: the C-Mod screens took {n_te_taken} te and {n_ne_taken} ne "
-                "readings along with the other variable's drops"
-            )
-
-        # After drop_in_both: a channel biased in one variable all shot is a calibration fault of that variable,
-        # like _te_faulty_channels, so its other variable stays.
-        # After the floors: the persistence screen must see the errors the fit will.
-        te_y = drop_broken_channels("te", rho_tor_norm, te_y, te_err)
-        ne_y = drop_broken_channels("ne", rho_tor_norm, ne_y, ne_err)
+        te_err[:, te_faulty] = np.nan
 
         return ShotFitInput(
             x=rho_tor_norm,

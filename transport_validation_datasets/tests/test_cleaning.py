@@ -1,201 +1,148 @@
-"""The channel screens a device calls: relative dips, shot-long biased or low channels, and the error inflation where two chord branches disagree."""
+"""Tests for the minimal physics sanity, radial coverage, and flux-function screens in cleaning.py."""
 
 import numpy as np
 
 from transport_validation_datasets.cleaning import (
-    branch_disagreement_errors,
-    drop_broken_channels,
+    branch_disagreement_core_frac,
+    clean_fit_rows,
+    drop_non_flux_function_slices,
+    drop_poor_coverage_rows,
     low_side_channels,
-    persistently_low_channels,
-    relative_dips,
 )
-
-
-def _pedestal_row(rho):
-    """A monotone Te-like profile with a tanh pedestal at rho 1."""
-    return 2.0 * (1.0 - rho**2) * 0.5 * (1.0 - np.tanh((rho - 1.0) / 0.03)) + 0.02
-
-
-class TestRelativeDips:
-    def test_dead_channel_in_pedestal_is_dropped(self):
-        rho = np.linspace(0.05, 1.05, 21)
-        y = _pedestal_row(rho)
-        y[16] = 0.016  # rho 0.85, neighbours read ~0.5
-        dips = relative_dips(rho[None, :], y[None, :])
-        assert dips[0, 16]
-        assert dips.sum() == 1
-
-    def test_dead_axis_channel_is_dropped(self):
-        rho = np.linspace(0.05, 1.05, 21)
-        y = _pedestal_row(rho)
-        y[0] = 0.15
-        dips = relative_dips(rho[None, :], y[None, :])
-        assert dips[0, 0]
-        assert dips.sum() == 1
-
-    def test_steep_pedestal_and_hollow_profile_survive(self):
-        rho = np.linspace(0.05, 1.05, 21)
-        pedestal = _pedestal_row(rho)
-        hollow = 1.0 + 0.4 * np.exp(-((rho - 0.3) ** 2) / 0.02) - 0.9 * rho**4
-        rows = np.stack([pedestal, hollow])
-        dips = relative_dips(np.stack([rho, rho]), rows)
-        assert not dips.any()
-
-    def test_pedestal_foot_is_not_judged(self):
-        rho = np.linspace(0.05, 1.05, 21)
-        y = _pedestal_row(rho)
-        y[19] = 0.005  # rho 1.0, between a pedestal channel and a SOL channel
-        dips = relative_dips(rho[None, :], y[None, :])
-        assert not dips.any()
-
-    def test_nan_channels_are_skipped(self):
-        rho = np.linspace(0.05, 1.05, 21)
-        y = _pedestal_row(rho)
-        y[15] = np.nan
-        y[16] = 0.016
-        dips = relative_dips(rho[None, :], y[None, :])
-        assert dips[0, 16]
-        assert not dips[0, 15]
-
-
-class TestDropBrokenChannels:
-    def _rows(self, n_slices=40):
-        # 21 channels evenly in rho over a parabolic profile, 2 percent noise on the 10 percent C-Mod error floors
-        rng = np.random.default_rng(0)
-        rho = np.linspace(0.0, 1.0, 21)
-        rho_rows = np.tile(rho, (n_slices, 1))
-        profile = 1.0 - 0.8 * rho**2
-        noise = 1.0 + 0.02 * rng.standard_normal((n_slices, rho.size))
-        value_rows = profile * noise
-        error_rows = 0.1 * np.abs(value_rows)
-        return rho_rows, value_rows, error_rows
-
-    def test_channel_biased_all_shot_is_dropped_its_neighbours_kept(self):
-        rho_rows, value_rows, error_rows = self._rows()
-        value_rows[:, 8] *= 1.6
-
-        value_out = drop_broken_channels("te", rho_rows, value_rows, error_rows)
-
-        dropped = np.isnan(value_out).all(axis=0)
-        assert np.flatnonzero(dropped).tolist() == [8]
-
-    def test_channel_biased_in_a_minority_of_slices_is_kept(self):
-        rho_rows, value_rows, error_rows = self._rows()
-        value_rows[:15, 8] *= 1.6
-
-        value_out = drop_broken_channels("te", rho_rows, value_rows, error_rows)
-
-        assert np.isfinite(value_out).all()
+from transport_validation_datasets.gp_fitting.batch_io import ShotFitInput
 
 
 def two_branch_slice(inboard_offset: float = 0.0, n_outboard: int = 60):
-    # One slice of a chord through the axis at R = 0.85 m, with rho linear in |R - 0.85|.
-    # 60 inboard channels, the MAST core spacing, and n_outboard outboard ones, interleaved in rho.
+    """One slice of a midplane chord with 60 inboard and n_outboard outboard channels."""
     r_inboard = np.linspace(0.30, 0.845, 60)
     r_outboard = np.linspace(0.852, 1.40, n_outboard)
     r_channel = np.concatenate([r_inboard, r_outboard])[None, :]
     rho = np.abs(r_channel - 0.85) / 0.55
     profile = 1.0 - 0.8 * rho**2
-    y = np.where(r_channel < 0.85, profile + inboard_offset, profile)
-    err = np.full(y.shape, 0.01)
+    y = np.where(r_channel < 0.85, np.maximum(profile + inboard_offset, 0.01), profile)
+    err = np.full(y.shape, 0.02)
     return rho, r_channel, y, err
 
 
-class TestBranchDisagreementErrors:
-    def test_offset_branches_get_half_the_offset_in_quadrature(self):
-        rho, r_channel, y, err = two_branch_slice(inboard_offset=0.1)
-        inboard = low_side_channels(rho, r_channel)
-
-        err_out = branch_disagreement_errors(rho, y, err, inboard)
-
-        assert (inboard == (r_channel < 0.85)).all()
-        # The two ends of the overlap have fewer than BRANCH_MIN_CHANNELS estimates in reach
-        interior = (rho > 0.05) & (rho < 0.95)
-        expected = np.hypot(0.01, 0.05)
-        assert np.allclose(err_out[interior], expected, rtol=1e-2)
-
-    def test_sparse_branch_is_inflated_like_the_dense_one(self):
-        # 20 outboard channels ~0.05 apart in rho, like the MAST outboard edge,
-        # too few for a window of their own branch
-        rho, r_channel, y, err = two_branch_slice(inboard_offset=0.1, n_outboard=20)
-        inboard = low_side_channels(rho, r_channel)
-
-        err_out = branch_disagreement_errors(rho, y, err, inboard)
-
-        interior_outboard = ~inboard & (rho > 0.05) & (rho < 0.95)
-        expected = np.hypot(0.01, 0.05)
-        assert np.allclose(err_out[interior_outboard], expected, rtol=1e-2)
-
-    def test_channels_past_the_overlap_keep_their_errors(self):
-        # The inboard branch stops at rho 0.7, as past MAX_INBOARD_RHO_TOR_NORM, the outboard one runs on to rho 1
-        rho, r_channel, y, err = two_branch_slice(inboard_offset=0.1)
-        inboard = low_side_channels(rho, r_channel)
-        y[inboard & (rho > 0.7)] = np.nan
-
-        err_out = branch_disagreement_errors(rho, y, err, inboard)
-
-        overlap = ~inboard & (rho > 0.05) & (rho < 0.65)
-        past = ~inboard & (rho > 0.8)
-        assert np.allclose(err_out[overlap], np.hypot(0.01, 0.05), rtol=1e-2)
-        assert np.allclose(err_out[past], 0.01)
-
-    def test_agreeing_branches_keep_their_errors(self):
-        rho, r_channel, y, err = two_branch_slice()
-        inboard = low_side_channels(rho, r_channel)
-
-        err_out = branch_disagreement_errors(rho, y, err, inboard)
-
-        assert np.allclose(err_out, err, rtol=1e-2)
-
-    def test_one_spike_inflates_nothing(self):
-        # The running median outvotes the spike, on its own branch and on the other,
-        # and leaves it to the spike screen with its own error
-        rho, r_channel, y, err = two_branch_slice()
-        i_spike = 90
-        y[0, i_spike] += 0.5
-        inboard = low_side_channels(rho, r_channel)
-
-        err_out = branch_disagreement_errors(rho, y, err, inboard)
-
-        assert np.allclose(err_out, err, rtol=1e-2)
-
-
-class TestPersistentlyLowChannels:
-    def _rows(self, n_slices=40):
-        # 41 channels evenly in rho over a parabolic profile, a little noise
-        rng = np.random.default_rng(0)
-        rho = np.linspace(0.0, 1.0, 41)
-        x_rows = np.tile(rho, (n_slices, 1))
-        y_rows = (1.0 - 0.8 * rho**2) * (
-            1.0 + 0.02 * rng.standard_normal((n_slices, rho.size))
+class TestCleanFitRows:
+    def test_drops_far_sol_invalid_readings_coupled_and_applies_floor(self):
+        x = np.array([[0.05, 0.3, 0.6, 0.9, 1.15]])
+        te_y = np.array([[2.0, 1.5, 0.0, 0.5, 0.1]])
+        te_err = np.array(
+            [[0.01, 0.1, 0.01, 0.1, 0.01]]
+        )  # ch 0 below 2% floor, ch 2 zero val
+        ne_y = np.array([[1.0, 0.8, 0.6, 0.4, 0.1]])
+        ne_err = np.array([[0.05, 1.2, 0.05, 0.05, 0.01]])  # ch 1 err > val
+        fi = ShotFitInput(
+            x=x,
+            te_y=te_y,
+            te_err=te_err,
+            ne_y=ne_y,
+            ne_err=ne_err,
+            time=np.array([0.5]),
         )
-        return x_rows, y_rows
 
-    def test_channel_low_all_shot_is_flagged(self):
-        x_rows, y_rows = self._rows()
-        y_rows[:, 12] *= 0.3
+        out = clean_fit_rows(fi, shot=1)
 
-        low = persistently_low_channels(x_rows, y_rows)
+        # ch 1 (huge ne_err), ch 2 (zero te_y), ch 4 (rho > 1.1) dropped in both Te and ne
+        assert np.flatnonzero(np.isfinite(out.te_y[0])).tolist() == [0, 3]
+        assert np.flatnonzero(np.isfinite(out.ne_y[0])).tolist() == [0, 3]
+        assert np.isnan(out.x[0, 4])
+        # ch 0 error floored from 0.01 to 2% of 2.0 = 0.04
+        np.testing.assert_allclose(out.te_err[0, 0], 0.04)
 
-        assert np.flatnonzero(low).tolist() == [12]
+    def test_pre_masked_single_variable_channel_leaves_other_variable_intact(self):
+        x = np.array([[0.05, 0.3, 0.6, 0.9]])
+        te_y = np.array([[2.0, np.nan, 1.0, 0.4]])
+        te_err = np.array([[0.1, np.nan, 0.1, 0.05]])
+        ne_y = np.array([[1.0, 0.8, 0.6, 0.4]])
+        ne_err = np.array([[0.05, 0.05, 0.05, 0.04]])
+        fi = ShotFitInput(
+            x=x,
+            te_y=te_y,
+            te_err=te_err,
+            ne_y=ne_y,
+            ne_err=ne_err,
+            time=np.array([0.5]),
+        )
 
-    def test_channel_low_in_a_minority_of_slices_is_kept(self):
-        x_rows, y_rows = self._rows()
-        y_rows[:10, 12] *= 0.3
+        out = clean_fit_rows(fi, shot=1)
 
-        low = persistently_low_channels(x_rows, y_rows)
+        assert np.isnan(out.te_y[0, 1])
+        assert np.isfinite(out.ne_y[0, 1])
 
-        assert not low.any()
 
-    def test_steep_edge_and_short_shot_are_not_judged(self):
-        # Past PERSISTENT_RHO_MAX the profile may fall faster than any neighbourhood median,
-        # and a channel seen in fewer than PERSISTENT_MIN_SLICES slices is never flagged
-        x_rows, y_rows = self._rows()
-        y_rows[:, -1] *= 0.1
-        low_edge = persistently_low_channels(x_rows, y_rows)
-        x_short, y_short = self._rows(n_slices=5)
-        y_short[:, 12] *= 0.3
-        low_short = persistently_low_channels(x_short, y_short)
+class TestDropPoorCoverageRows:
+    def test_keeps_well_covered_and_drops_no_core_no_edge_and_wide_gap(self):
+        x_good = np.linspace(0.05, 1.0, 12)
+        x_no_core = np.linspace(0.15, 1.0, 12)
+        x_no_edge = np.linspace(0.05, 0.75, 12)
+        x_gap = np.array(
+            [0.05, 0.12, 0.20, 0.30, 0.35, 0.80, 0.85, 0.90, 0.95, 1.0, 1.02, 1.05]
+        )
+        # Core channels plus one far-SOL point in (1.05, 1.1] must not bypass the edge gate
+        x_sol_only = np.array(
+            [0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.12, 0.14, 0.16, 1.08]
+        )
+        x = np.vstack([x_good, x_no_core, x_no_edge, x_gap, x_sol_only])
+        y = np.ones_like(x)
+        e = np.full_like(x, 0.05)
+        fi = ShotFitInput(
+            x=x,
+            te_y=y,
+            te_err=e,
+            ne_y=y.copy(),
+            ne_err=e.copy(),
+            time=np.arange(5, dtype=float),
+        )
 
-        assert not low_edge.any()
-        assert not low_short.any()
+        out = drop_poor_coverage_rows(fi, shot=1)
+
+        assert np.isfinite(out.te_y[0]).all()
+        assert np.isnan(out.te_y[1]).all()
+        assert np.isnan(out.te_y[2]).all()
+        assert np.isnan(out.te_y[3]).all()
+        assert np.isnan(out.te_y[4]).all()
+
+
+class TestFluxFunctionCheck:
+    def test_agreeing_branches_survive(self):
+        rho, r_ch, y, err = two_branch_slice(inboard_offset=0.05)
+        inboard = low_side_channels(rho, r_ch)
+
+        diff = branch_disagreement_core_frac(rho[0], y[0], err[0], inboard[0])
+        te_out, te_err_out, ne_out, ne_err_out = drop_non_flux_function_slices(
+            rho, y, err, y, err, inboard, shot=1
+        )
+
+        assert diff < 0.1
+        assert np.isfinite(te_out).all()
+        assert np.isfinite(te_err_out).all()
+        assert np.isfinite(ne_out).all()
+        assert np.isfinite(ne_err_out).all()
+
+    def test_strongly_divergent_branches_drop_entire_slice_for_both_variables(self):
+        rho, r_ch, te_bad, err = two_branch_slice(inboard_offset=0.45)
+        _, _, ne_good, _ = two_branch_slice(inboard_offset=0.0)
+        inboard = low_side_channels(rho, r_ch)
+
+        te_out, te_err_out, ne_out, ne_err_out = drop_non_flux_function_slices(
+            rho, te_bad, err, ne_good, err, inboard, shot=1
+        )
+
+        assert np.isnan(te_out).all()
+        assert np.isnan(te_err_out).all()
+        assert np.isnan(ne_out).all()
+        assert np.isnan(ne_err_out).all()
+
+    def test_single_spike_does_not_trip_flux_function_check(self):
+        rho, r_ch, y, err = two_branch_slice(inboard_offset=0.0)
+        y[0, 90] += 2.0
+        inboard = low_side_channels(rho, r_ch)
+
+        te_out, _, ne_out, _ = drop_non_flux_function_slices(
+            rho, y, err, y, err, inboard, shot=1
+        )
+
+        assert np.isfinite(te_out).all()
+        assert np.isfinite(ne_out).all()
