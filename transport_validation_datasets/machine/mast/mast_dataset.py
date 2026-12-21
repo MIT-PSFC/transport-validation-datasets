@@ -317,11 +317,21 @@ class MASTDataWorkflow(DataWorkflow):
     min_fresh_profile_rate = 20.0
     # Shots the filters reject outright, skipped here to save the processing.
     # 29430: broken bolometer, the raw radiated power spans -2.2 to +40.5 MW while the input power stays below 5 MW.
-    # 27430 and 28049: P_rad flat at 1.80 and 1.72 MW (min = median) over the whole shot, a stuck bolometer
-    # whose radiated fraction (~0.48) passes the cuts.
+    # 27430 and 28049: P_rad flat at 1.80 and 1.72 MW (min = median) over the whole shot,
+    # a stuck bolometer whose radiated fraction (~0.48) passes the cuts.
+    # 24152, 24897, 24912, 27431, 28047, 28050, 28073, and 28153: stuck bolometer,
+    # P_rad stays within 1 percent of a 1.37-1.81 MW floor over 72-94 percent of the kept slices.
     shot_blacklist = (
+        24152,
+        24897,
+        24912,
         27430,
+        27431,
+        28047,
         28049,
+        28050,
+        28073,
+        28153,
         28938,
         28976,
         28988,
